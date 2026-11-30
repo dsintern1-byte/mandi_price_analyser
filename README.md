@@ -262,3 +262,47 @@ Tests that need no database server run against in-memory SQLite (see `tests/conf
 ## Project Objective
 
 The objective is to build a reliable agricultural market analytics platform that transforms mandi price data into meaningful insights and supports better data-driven decision
+---
+
+## React dashboard frontend (redesigned)
+
+The project now includes a polished React + Vite dashboard in `frontend/src`. It uses the existing FastAPI endpoints and database; no backend rewrite or new API routes are required.
+
+### Development
+
+Run the FastAPI backend in one terminal using the existing project instructions. In another terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173`. Vite proxies `/api` and `/health` requests to `http://127.0.0.1:8000`.
+
+### Production / serve React through FastAPI
+
+```bash
+cd frontend
+npm install
+npm run build
+```
+
+Then start FastAPI using the existing command. FastAPI serves the compiled React app from `frontend/dist` at `/` and its fingerprinted assets from `/assets`. If `frontend/dist` does not exist, the original static frontend remains the fallback.
+
+### API configuration
+
+For same-origin production hosting, leave `VITE_API_BASE_URL` empty. For a separately hosted frontend, set `VITE_API_BASE_URL` in `frontend/.env` to the FastAPI origin, for example `https://your-api.example.com`, and configure the backend CORS allowlist for the frontend origin.
+
+### Frontend sections
+
+- Overview and latest price records
+- Price analysis and historical trends
+- Five-commodity comparison and MSP position
+- Mandi and district comparison
+- District analysis and district × commodity coverage matrix
+- Multi-commodity price/index trends
+- Source health, refresh status and collection logs
+- CSV report downloads
+
+All dashboard data is loaded from the existing `/api/*` endpoints. The UI does not substitute invented market prices for unavailable backend data.

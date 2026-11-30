@@ -36,11 +36,12 @@ mimetypes.add_type("image/svg+xml", ".svg")
 APP_VERSION = "0.6.0"
 STARTED_AT = time.time()
 FRONTEND_DIR = BASE_DIR / "frontend"
+DIST_DIR = FRONTEND_DIR / "dist"
 INDEX_FILE = FRONTEND_DIR / "index.html"
 SLOW_REQUEST_SECONDS = 1.0
 
 CSP = (
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
     "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; "
     "form-action 'self'; frame-ancestors 'none'"
 )
@@ -288,9 +289,14 @@ def _asset_version() -> str:
 
 @app.get("/", include_in_schema=False)
 def index():
+    # Prefer the compiled React/Vite application when it has been built.
+    # The original static frontend remains available as a safe fallback.
+    react_index = DIST_DIR / "index.html"
+    if react_index.exists():
+        return FileResponse(react_index, headers={"Cache-Control": "no-cache"})
     if not INDEX_FILE.exists():
         return JSONResponse(status_code=404, content={
-            "detail": "frontend/index.html not found. The API is running; see /docs."})
+            "detail": "Frontend build not found. Run `npm run build` in frontend/. The API is running; see /docs."})
     html = INDEX_FILE.read_text(encoding="utf-8").replace("__ASSET_V__", _asset_version())
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
@@ -307,3 +313,8 @@ def favicon():
 for _sub in ("css", "js", "vendor"):
     if (FRONTEND_DIR / _sub).is_dir():
         app.mount(f"/static/{_sub}", CachedStatic(directory=str(FRONTEND_DIR / _sub)), name=f"static-{_sub}")
+
+# Vite emits fingerprinted production assets under frontend/dist/assets.
+# Mounting this only when the build exists keeps the API usable before frontend compilation.
+if (DIST_DIR / "assets").is_dir():
+    app.mount("/assets", CachedStatic(directory=str(DIST_DIR / "assets")), name="react-assets")
