@@ -108,6 +108,7 @@
     var f = Object.assign({}, filters);
     panels.kpi.load(f); panels.trend.load(f); panels.compare.load(f); panels.table.load(f);
     panels.cmp.load(f); panels.msp.load(f); panels.dist.load(f);
+    panels.sources.load();
     if (panels.logs.isOpen()) panels.logs.load();
   }
 
@@ -270,6 +271,7 @@
     });
     panels.table = P.TablePanel($("#tablePanel"));
     var pickCommodity = function (c) { applyFilters({ commodity: c }); scrollTo("#kpis"); };
+    panels.sources = M.sources.SourcesPanel($("#srcPanel"));
     panels.cmp = M.analysis.CommodityPanel($("#cmpPanel"), $("#cmpChart"), pickCommodity);
     panels.msp = M.analysis.MspPanel($("#mspPanel"), $("#mspChart"), $("#mspBreakPanel"), pickCommodity);
     panels.dist = M.analysis.DistrictPanel($("#distPanel"), $("#distChart"), function (d) { applyFilters({ district: d, market: "" }); scrollTo("main"); });

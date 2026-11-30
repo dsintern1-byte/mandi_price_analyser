@@ -12,6 +12,8 @@ from ..database import get_db
 from ..scheduler import next_run_time
 from ..services import queries
 from ..services.queries import Filters
+from ..services.source_status import source_status
+from ..sources.registry import build_sources
 from ..services.validation import ALLOWED_COMMODITIES
 from ..commodities import normalize_commodity
 
@@ -181,6 +183,12 @@ def export_report(
         content=buf.getvalue(), media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{name}"'},
     )
+
+
+@router.get("/sources")
+def sources_status(db: Session = Depends(get_db)):
+    """Per-source availability, last successful fetch, failed requests and freshness."""
+    return source_status(db, build_sources(), settings.refresh_interval_hours)
 
 
 @router.get("/freshness")

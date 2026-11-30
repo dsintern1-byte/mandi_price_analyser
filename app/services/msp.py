@@ -130,7 +130,10 @@ def seed_msp(db: Session) -> tuple[int, int]:
 
 
 def init_reference_data(engine, session_factory) -> tuple[int, int]:
-    """Create msp_rates if the database predates it, then seed. Safe to run on every start."""
-    MspRate.__table__.create(bind=engine, checkfirst=True)
+    """Create any table the database predates (msp_rates, record_sources, source_fetch_logs,
+    price_verifications), then seed MSP. Existing tables are never altered. Safe on every start."""
+    from ..database import Base
+    from .. import models  # noqa: F401  (registers every table)
+    Base.metadata.create_all(bind=engine, checkfirst=True)
     with session_factory() as db:
         return seed_msp(db)

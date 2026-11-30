@@ -198,6 +198,28 @@
       <div class="overlay" data-role="loading"><span class="spinner"></span></div>
     </section>
 
+    <!-- Data sources & freshness -->
+    <section class="card panel" id="srcPanel" aria-labelledby="srcTitle">
+      <div class="card-head">
+        <h2 id="srcTitle">Data sources &amp; freshness</h2>
+        <span class="badge" id="srcOverall">…</span>
+      </div>
+      <p class="muted small" id="srcMsg"></p>
+      <div class="panel-msg" data-role="msg"></div>
+      <div class="table-wrap"><table id="srcTable">
+        <caption class="sr-only">Availability of each data source</caption>
+        <thead><tr><th>Source</th><th>Role</th><th>Status</th><th>Last successful fetch</th><th class="num">Latest price date</th>
+          <th class="num">Failed requests (24 h)</th><th class="num">Records</th><th>Freshness</th></tr></thead>
+        <tbody id="srcBody"></tbody></table></div>
+      <h3 class="subhead">Coverage by commodity</h3>
+      <div class="table-wrap"><table id="srcCov">
+        <caption class="sr-only">Last result of each source for each commodity</caption>
+        <thead id="srcCovHead"></thead><tbody id="srcCovBody"></tbody></table></div>
+      <div class="fallback-box" id="srcFallback"></div>
+      <div class="fallback-box" id="srcVerify" hidden></div>
+      <div class="overlay" data-role="loading"><span class="spinner"></span></div>
+    </section>
+
     <!-- Table -->
     <section class="card panel" id="tablePanel" aria-labelledby="tableTitle">
       <div class="card-head">
@@ -245,6 +267,7 @@
   <script src="/static/js/charts.js?v=__ASSET_V__"></script>
   <script src="/static/js/panels.js?v=__ASSET_V__"></script>
   <script src="/static/js/analysis.js?v=__ASSET_V__"></script>
+  <script src="/static/js/sources.js?v=__ASSET_V__"></script>
   <script src="/static/js/app.js?v=__ASSET_V__"></script>
   <noscript><p class="wrap">This dashboard needs JavaScript enabled.</p></noscript>
 </body>

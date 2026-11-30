@@ -27,6 +27,40 @@ class Settings(BaseSettings):
     api_max_pages: int = 1
     api_retries: int = 3
 
+    # ---- Multi-source collection ------------------------------------------------------------
+    # Primary: official data.gov.in (Agmarknet) mandi price API. Needs a free personal API key
+    # from data.gov.in (My Account -> API Key). Never commit the key; put it in .env.
+    data_gov_api_key: str = ""
+    data_gov_base_url: str = "https://api.data.gov.in/resource"
+    data_gov_resource_id: str = "9ef84268-d588-465a-a308-a864a43d0070"   # Current daily mandi prices
+    # Additional: variety-wise daily market prices. Resource id is NOT verified by the project;
+    # confirm it on data.gov.in (dataset -> API tab) or with `python -m scripts.check_sources`.
+    data_gov_variety_resource_id: str = "35985678-0d79-46b4-9ed6-6f13308a1d24"
+    data_gov_variety_enabled: bool = True
+    data_gov_page_size: int = 500
+    data_gov_max_pages: int = 20
+
+    legacy_source_enabled: bool = True        # the original api.dharun.dev mirror (mandi_api_url)
+
+    # Secondary verification (never writes prices). e-NAM has no documented public price API,
+    # so this stays off until you point it at a JSON endpoint you have access to.
+    enam_enabled: bool = False
+    enam_data_url: str = ""
+    enam_records_key: str = "data"
+    enam_probe_url: str = "https://enam.gov.in/web/"
+    verify_tolerance_pct: float = 10.0
+
+    # Shared HTTP behaviour for every source
+    source_connect_timeout: int = 10
+    source_read_timeout: int = 30
+    source_retries: int = 3                   # extra attempts after the first
+    source_backoff_seconds: float = 1.5       # 1.5s, 3s, 6s ... (Retry-After is honoured)
+    # If one source fails on this many commodities in a row, skip it for the rest of the run.
+    source_trip_after: int = 2
+    # False = ask the next source only when a higher-priority one gave nothing for a commodity.
+    # True  = also collect from every enabled additional source (more varieties, more requests).
+    merge_all_sources: bool = False
+
     refresh_interval_hours: int = 3
     target_state: str = "Rajasthan"
     cors_origins: str = "http://localhost:8000"

@@ -63,3 +63,58 @@ CREATE TABLE IF NOT EXISTS msp_rates (
   UNIQUE KEY uq_msp_commodity_season (commodity, season),
   KEY ix_msp_commodity_from (commodity, applies_from)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Multi-source collection (additive; mandi_prices is unchanged). No FOREIGN KEYs on purpose:
+-- records are never deleted, and mandi_prices.id is UNSIGNED.
+CREATE TABLE IF NOT EXISTS record_sources (
+  id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  price_id      BIGINT UNSIGNED NOT NULL,
+  source        VARCHAR(40) NOT NULL COMMENT 'datagov | datagov_variety | legacy',
+  priority      INT NOT NULL DEFAULT 0 COMMENT 'lower number wins a price conflict',
+  first_seen_at DATETIME NOT NULL,
+  last_seen_at  DATETIME NOT NULL,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_record_source (price_id, source),
+  KEY ix_record_source_source (source)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS source_fetch_logs (
+  id               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  run_id           BIGINT UNSIGNED NULL COMMENT 'fetch_logs.id of the refresh',
+  source           VARCHAR(40)  NOT NULL,
+  commodity        VARCHAR(100) NOT NULL,
+  status           VARCHAR(20)  NOT NULL COMMENT 'ok | empty | failed | skipped',
+  requests         INT NOT NULL DEFAULT 0,
+  failed_requests  INT NOT NULL DEFAULT 0,
+  pages            INT NOT NULL DEFAULT 0,
+  records_fetched  INT NOT NULL DEFAULT 0,
+  records_valid    INT NOT NULL DEFAULT 0,
+  records_rejected INT NOT NULL DEFAULT 0,
+  records_inserted INT NOT NULL DEFAULT 0,
+  records_updated  INT NOT NULL DEFAULT 0,
+  conflicts        INT NOT NULL DEFAULT 0,
+  latest_price_date DATE NULL,
+  error_message    TEXT NULL,
+  started_at       DATETIME NOT NULL,
+  finished_at      DATETIME NOT NULL,
+  PRIMARY KEY (id),
+  KEY ix_sfl_source_finished (source, finished_at),
+  KEY ix_sfl_source_commodity (source, commodity),
+  KEY ix_sfl_run (run_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS price_verifications (
+  id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  run_id         BIGINT UNSIGNED NULL,
+  source         VARCHAR(40)  NOT NULL,
+  commodity      VARCHAR(100) NOT NULL,
+  compared       INT NOT NULL DEFAULT 0,
+  matched        INT NOT NULL DEFAULT 0,
+  discrepancies  INT NOT NULL DEFAULT 0,
+  unmatched      INT NOT NULL DEFAULT 0,
+  tolerance_pct  DECIMAL(6,2) NOT NULL,
+  sample         TEXT NULL,
+  checked_at     DATETIME NOT NULL,
+  PRIMARY KEY (id),
+  KEY ix_pv_source_checked (source, checked_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

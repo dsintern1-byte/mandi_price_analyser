@@ -63,6 +63,75 @@ class MspRate(Base):
     )
 
 
+class RecordSource(Base):
+    """Which source(s) reported a price record. Additive: mandi_prices itself is unchanged.
+
+    Rows from before the upgrade have no RecordSource row and count as 'untracked (legacy)'.
+    """
+    __tablename__ = "record_sources"
+    __table_args__ = (
+        UniqueConstraint("price_id", "source", name="uq_record_source"),
+        Index("ix_record_source_source", "source"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    # No FOREIGN KEY on purpose: mandi_prices.id is BIGINT UNSIGNED in sql/schema.sql and MySQL rejects a
+    # signed->unsigned FK. Rows are never deleted, so integrity is kept by the application.
+    price_id: Mapped[int] = mapped_column(BigIntPK, nullable=False)
+    source: Mapped[str] = mapped_column(String(40), nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class SourceFetchLog(Base):
+    """One row per source x commodity x refresh run: what was asked, what came back."""
+    __tablename__ = "source_fetch_logs"
+    __table_args__ = (
+        Index("ix_sfl_source_finished", "source", "finished_at"),
+        Index("ix_sfl_source_commodity", "source", "commodity"),
+        Index("ix_sfl_run", "run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    run_id: Mapped[int | None] = mapped_column(BigIntPK)             # fetch_logs.id of the refresh
+    source: Mapped[str] = mapped_column(String(40), nullable=False)
+    commodity: Mapped[str] = mapped_column(String(100), nullable=False)
+    # ok | empty | failed | skipped | not_configured | disabled
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_requests: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    pages: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    records_fetched: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    records_valid: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    records_rejected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    records_inserted: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    records_updated: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    conflicts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    latest_price_date: Mapped[date | None] = mapped_column(Date)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    finished_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class PriceVerification(Base):
+    """Result of cross-checking stored prices against a verification source (e.g. e-NAM)."""
+    __tablename__ = "price_verifications"
+    __table_args__ = (Index("ix_pv_source_checked", "source", "checked_at"),)
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    run_id: Mapped[int | None] = mapped_column(BigIntPK)
+    source: Mapped[str] = mapped_column(String(40), nullable=False)
+    commodity: Mapped[str] = mapped_column(String(100), nullable=False)
+    compared: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    matched: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    discrepancies: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    unmatched: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    tolerance_pct: Mapped[float] = mapped_column(Numeric(6, 2), nullable=False)
+    sample: Mapped[str | None] = mapped_column(Text)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
 class FetchLog(Base):
     __tablename__ = "fetch_logs"
     __table_args__ = (

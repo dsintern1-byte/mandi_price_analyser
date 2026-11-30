@@ -6,13 +6,16 @@ import threading
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from ..commodities import BY_NAME, COMMODITY_NAMES
+from ..commodities import COMMODITY_NAMES
 from ..config import settings
 from ..database import SessionLocal
-from ..models import FetchLog, MandiPrice
-from .api_client import ApiError, MandiApiClient
+from ..models import FetchLog, MandiPrice, RecordSource, SourceFetchLog
+from ..sources.base import ApiError, Source, SourceAuthError, SourceResult, TransientError
+from ..sources.http import redact
+from ..sources.registry import build_sources, price_sources, verification_sources
+from . import verify
 from .validation import validate_record
 
 logger = logging.getLogger(__name__)
@@ -21,6 +24,9 @@ COMMODITIES = COMMODITY_NAMES  # Wheat, Mustard, Bajra, Soybean, Gram (see app/c
 PRICE_FIELDS = ("min_price", "max_price", "modal_price")
 CHUNK = 500
 MAX_REJECT_SAMPLES = 5
+# Rows stored before source tracking existed have no RecordSource row. They came from the mirror
+# API, so for conflict decisions they rank like the legacy source.
+UNTRACKED_PRIORITY = 2
 
 # One refresh at a time per process (scheduler and manual button share this lock).
 _refresh_lock = threading.Lock()
@@ -41,8 +47,19 @@ def _same_price(a, b) -> bool:
     return Decimal(str(a)) == Decimal(str(b))
 
 
-def upsert_prices(db, rows: list[dict], now: datetime) -> tuple[int, int]:
-    """Insert new rows, update rows whose prices changed, skip identical ones."""
+def upsert_prices_detailed(db, rows: list[dict], now: datetime, source: str | None = None,
+                           priority: int = 0) -> dict:
+    """Insert new rows, update changed prices, record which source reported each row.
+
+    Rules (nothing is ever deleted, nothing is ever replaced by a missing value or a zero):
+      * a missing price from the source never overwrites a stored price;
+      * a stored missing price may be filled in by any source;
+      * when two sources disagree on a stored price, the higher-priority source (lower number)
+        wins; a lower-priority source's different price is counted as a conflict and ignored.
+    """
+    out = {"inserted": 0, "updated": 0, "conflicts": 0, "latest_date": None}
+    if not rows:
+        return out
     hashes = [r["record_hash"] for r in rows]
     existing: dict[str, MandiPrice] = {}
     for i in range(0, len(hashes), CHUNK):
@@ -50,18 +67,66 @@ def upsert_prices(db, rows: list[dict], now: datetime) -> tuple[int, int]:
         for obj in db.execute(stmt).scalars():
             existing[obj.record_hash] = obj
 
-    inserted = updated = 0
+    owner: dict[int, int] = {}
+    if source is not None and existing:
+        ids = [o.id for o in existing.values()]
+        for i in range(0, len(ids), CHUNK):
+            q = (select(RecordSource.price_id, func.min(RecordSource.priority))
+                 .where(RecordSource.price_id.in_(ids[i:i + CHUNK])).group_by(RecordSource.price_id))
+            owner.update({pid: pri for pid, pri in db.execute(q)})
+
+    touched: list[MandiPrice] = []
     for row in rows:
+        out["latest_date"] = max(filter(None, [out["latest_date"], row["price_date"]]))
         obj = existing.get(row["record_hash"])
         if obj is None:
-            db.add(MandiPrice(**row, fetched_at=now, updated_at=now))
-            inserted += 1
-        elif not all(_same_price(getattr(obj, f), row[f]) for f in PRICE_FIELDS):
-            for f in PRICE_FIELDS:
-                setattr(obj, f, row[f])
+            obj = MandiPrice(**row, fetched_at=now, updated_at=now)
+            db.add(obj)
+            out["inserted"] += 1
+            touched.append(obj)
+            continue
+        touched.append(obj)
+        rank = owner.get(obj.id, UNTRACKED_PRIORITY)
+        may_overwrite = source is None or priority <= rank
+        changed = conflict = False
+        for f in PRICE_FIELDS:
+            new, cur = row[f], getattr(obj, f)
+            if new is None or _same_price(cur, new):
+                continue                      # never replace a stored price with "missing"
+            if cur is None or may_overwrite:  # fill a gap, or the better source wins
+                setattr(obj, f, new)
+                changed = True
+            else:
+                conflict = True
+        if changed:
             obj.updated_at = now
-            updated += 1
-    return inserted, updated
+            out["updated"] += 1
+        if conflict:
+            out["conflicts"] += 1
+
+    if source is not None:
+        db.flush()  # new rows get their ids
+        ids = [o.id for o in touched]
+        have: dict[int, RecordSource] = {}
+        for i in range(0, len(ids), CHUNK):
+            q = select(RecordSource).where(RecordSource.source == source,
+                                           RecordSource.price_id.in_(ids[i:i + CHUNK]))
+            have.update({rs.price_id: rs for rs in db.execute(q).scalars()})
+        for obj in touched:
+            rs = have.get(obj.id)
+            if rs is None:
+                db.add(RecordSource(price_id=obj.id, source=source, priority=priority,
+                                    first_seen_at=now, last_seen_at=now))
+            else:
+                rs.last_seen_at = now
+        db.flush()  # so a later source in the same refresh sees this attribution (priority checks)
+    return out
+
+
+def upsert_prices(db, rows: list[dict], now: datetime) -> tuple[int, int]:
+    """Backwards-compatible wrapper: (inserted, updated)."""
+    out = upsert_prices_detailed(db, rows, now)
+    return out["inserted"], out["updated"]
 
 
 def log_to_dict(log: FetchLog) -> dict:
@@ -76,48 +141,70 @@ def log_to_dict(log: FetchLog) -> dict:
     }
 
 
-def run_refresh(trigger: str = "manual", client: MandiApiClient | None = None,
-                session_factory=SessionLocal) -> dict | None:
-    """Run one refresh. Returns the fetch-log dict, or None if one is already running."""
+def run_refresh(trigger: str = "manual", client=None, session_factory=SessionLocal,
+                sources: list[Source] | None = None) -> dict | None:
+    """Run one refresh. Returns the fetch-log dict, or None if one is already running.
+
+    `client` (legacy-style object with fetch(state, commodity)) restricts the run to that one
+    client; `sources` supplies an explicit source list. With neither, sources come from settings.
+    """
     if not _refresh_lock.acquire(blocking=False):
         logger.warning("Refresh (%s) skipped: another refresh is already running", trigger)
         return None
     try:
-        return _run(trigger, client or MandiApiClient(), session_factory)
+        return _run(trigger, sources if sources is not None else build_sources(client), session_factory)
     finally:
         _refresh_lock.release()
 
 
 class _Collected:
-    """What one commodity contributed to a refresh."""
+    """What one source contributed for one commodity."""
 
     def __init__(self):
         self.rows: dict[str, dict] = {}
         self.fetched = 0
         self.rejected = 0
+        self.requests = 0
+        self.failed_requests = 0
+        self.pages = 0
         self.samples: list[str] = []
         self.notes: list[str] = []
-        self.api_failed = False      # every upstream name we tried errored out
-        self.unavailable = False     # the API answered, but had nothing for this commodity
+        self.api_failed = False      # the source errored and gave nothing usable
+        self.unavailable = False     # the source answered, but had nothing for this commodity
+        self.error: str | None = None
+        self.hard_failure = False    # source-wide problem (down / key rejected): trips the breaker
 
 
-def _collect(client: MandiApiClient, commodity: str) -> _Collected:
-    """Fetch one commodity, trying each upstream spelling until one yields valid rows.
+def _collect(source: Source, commodity: str) -> _Collected:
+    """Ask one source for one commodity, trying each spelling until valid rows come back.
 
-    The upstream API is not documented to accept one fixed name per crop (e.g. "Soybean" vs
-    "Soyabean"), so we try the known spellings in order and keep the first that returns valid
-    Rajasthan rows for exactly this commodity.
+    Rows must be Rajasthan rows for exactly this commodity; anything else is rejected, so a
+    misbehaving source can never mix crops or states into the data.
     """
     out = _Collected()
     last_error: ApiError | None = None
-    for api_name in BY_NAME[commodity].api_names:
+    for api_name in source.api_names(commodity):
         try:
-            result = client.fetch(settings.target_state, api_name)
+            result: SourceResult = source.fetch(settings.target_state, api_name)
+        except SourceAuthError as exc:
+            last_error, out.hard_failure = exc, True
+            out.failed_requests += 1
+            logger.error("[%s] %s: %s", source.name, commodity, redact(exc))
+            break
+        except TransientError as exc:
+            last_error, out.hard_failure = exc, True
+            out.failed_requests += 1
+            logger.error("[%s] %s (as '%s') is unreachable: %s", source.name, commodity, api_name, redact(exc))
+            break
         except ApiError as exc:
             last_error = exc
-            logger.error("API failure for %s (as '%s'): %s", commodity, api_name, exc)
+            out.failed_requests += 1
+            logger.error("[%s] API failure for %s (as '%s'): %s", source.name, commodity, api_name, redact(exc))
             continue
-        out.notes.extend(result.warnings)
+        out.requests += result.requests
+        out.failed_requests += result.failed_requests
+        out.pages += result.pages
+        out.notes.extend(f"{source.name}: {w}" for w in result.warnings)
         if not result.records:
             continue
         out.fetched += len(result.records)
@@ -134,22 +221,50 @@ def _collect(client: MandiApiClient, commodity: str) -> _Collected:
                 got += 1
         if got:
             return out
-        out.notes.append(f"{commodity}: '{api_name}' returned {len(result.records)} record(s) but none were valid")
+        out.notes.append(f"{source.name}: {commodity}: '{api_name}' returned {len(result.records)} record(s) but none were valid")
 
     if last_error is not None:
-        # At least one request failed and nothing usable came back from the others, so we cannot
-        # tell "no data" from "outage": report it as a failure rather than hiding it.
+        # At least one request failed and nothing usable came back, so "no data" cannot be told
+        # apart from an outage: report a failure rather than hiding it.
         out.api_failed = True
-        out.notes.append(f"{commodity}: API failure - {last_error}")
+        out.error = redact(last_error)   # API keys must never reach the DB, logs or the UI
+        out.notes.append(f"{source.name}: {commodity}: API failure - {redact(last_error)}")
     elif out.fetched == 0:
         out.unavailable = True
-        out.notes.append(f"{commodity}: no records published by the API right now")
+        out.notes.append(f"{source.name}: {commodity}: no records published right now")
     else:
-        out.api_failed = True  # data arrived but all of it was unusable: worth a 'partial'
+        out.api_failed = True  # data arrived but all of it was unusable
+        out.error = "all records were rejected by validation"
     return out
 
 
-def _run(trigger: str, client: MandiApiClient, session_factory) -> dict:
+class _Breaker:
+    """Skip a source for the rest of the run after N consecutive hard failures."""
+
+    def __init__(self, trip_after: int):
+        self.trip_after, self.streak, self.tripped = max(1, trip_after), 0, False
+
+    def record(self, hard_failure: bool) -> None:
+        self.streak = self.streak + 1 if hard_failure else 0
+        if self.streak >= self.trip_after:
+            self.tripped = True
+
+
+def _source_log(db, run_id, source: str, commodity: str, status: str, started, finished,
+                got: _Collected | None = None, stats: dict | None = None, error: str | None = None):
+    stats = stats or {}
+    db.add(SourceFetchLog(
+        run_id=run_id, source=source, commodity=commodity, status=status,
+        requests=got.requests if got else 0, failed_requests=got.failed_requests if got else 0,
+        pages=got.pages if got else 0,
+        records_fetched=got.fetched if got else 0, records_valid=len(got.rows) if got else 0,
+        records_rejected=got.rejected if got else 0,
+        records_inserted=stats.get("inserted", 0), records_updated=stats.get("updated", 0),
+        conflicts=stats.get("conflicts", 0), latest_price_date=stats.get("latest_date"),
+        error_message=(error or (got.error if got else None)), started_at=started, finished_at=finished))
+
+
+def _run(trigger: str, sources: list[Source], session_factory) -> dict:
     db = session_factory()
     log = FetchLog(trigger_source=trigger, status="running", started_at=utcnow())
     db.add(log)
@@ -158,43 +273,87 @@ def _run(trigger: str, client: MandiApiClient, session_factory) -> dict:
 
     notes: list[str] = []
     rejected_samples: list[str] = []
-    fetched = rejected = failed_calls = 0
-    valid: dict[str, dict] = {}
+    fetched = rejected = failed_commodities = valid_total = inserted = updated = conflicts = 0
+    unconfigured_noted: set[str] = set()
 
     try:
-        for commodity in COMMODITIES:
-            got = _collect(client, commodity)
-            notes.extend(got.notes)
-            fetched += got.fetched
-            rejected += got.rejected
-            rejected_samples.extend(got.samples[: max(0, MAX_REJECT_SAMPLES - len(rejected_samples))])
-            if got.api_failed:
-                failed_calls += 1
-            valid.update(got.rows)
-            # An empty answer for a crop (off-season, no arrivals today) is normal for 5 crops:
-            # it is noted in the log but does not turn the whole refresh into a 'partial'.
+        prices = price_sources(sources)
+        for s in sources:
+            s.begin_run()
+        breakers = {s.name: _Breaker(settings.source_trip_after) for s in prices}
 
-        inserted = updated = 0
-        if valid:
-            inserted, updated = upsert_prices(db, list(valid.values()), utcnow())
+        for commodity in COMMODITIES:
+            data_from: str | None = None
+            failures = 0
+            for src in prices:
+                if data_from and not settings.merge_all_sources:
+                    break
+                usable, why = src.configured()
+                if not usable:
+                    if src.name not in unconfigured_noted:
+                        notes.append(f"{src.name}: skipped ({why})")
+                        unconfigured_noted.add(src.name)
+                    continue
+                started = utcnow()
+                if breakers[src.name].tripped:
+                    _source_log(db, log.id, src.name, commodity, "skipped", started, started,
+                                error="skipped: source failed repeatedly earlier in this refresh")
+                    continue
+
+                got = _collect(src, commodity)
+                breakers[src.name].record(got.hard_failure)
+                notes.extend(got.notes)
+                fetched += got.fetched
+                rejected += got.rejected
+                rejected_samples.extend(got.samples[: max(0, MAX_REJECT_SAMPLES - len(rejected_samples))])
+
+                if got.rows:
+                    stats = upsert_prices_detailed(db, list(got.rows.values()), utcnow(),
+                                                   source=src.name, priority=src.priority)
+                    inserted += stats["inserted"]; updated += stats["updated"]; conflicts += stats["conflicts"]
+                    valid_total += len(got.rows)
+                    data_from = data_from or src.name
+                    _source_log(db, log.id, src.name, commodity, "ok", started, utcnow(), got, stats)
+                elif got.api_failed:
+                    failures += 1
+                    _source_log(db, log.id, src.name, commodity, "failed", started, utcnow(), got)
+                else:
+                    _source_log(db, log.id, src.name, commodity, "empty", started, utcnow(), got)
+            # An empty answer for a crop (off-season, no arrivals today) is normal for five crops:
+            # it does not make the refresh 'partial'. Only a commodity that no source could
+            # deliver while at least one source errored counts as a failure.
+            if data_from is None and failures:
+                failed_commodities += 1
+            if data_from and failures:
+                notes.append(f"{commodity}: served by '{data_from}' after another source failed")
 
         if rejected_samples:
             notes.append(f"{rejected} rejected row(s), e.g. " + "; ".join(rejected_samples))
+        if conflicts:
+            notes.append(f"{conflicts} record(s) had a different price from a lower-priority source; kept the higher-priority price")
 
-        if not valid:
+        if not valid_total:
             status = "failed"
-            notes.append("No valid records were stored")
-        elif failed_calls:
+            latest = db.scalar(select(func.max(MandiPrice.price_date)))
+            notes.append("No valid records were stored from any live source; the dashboard keeps "
+                         "serving stored history" + (f" (latest price date {latest.isoformat()})" if latest else ""))
+        elif failed_commodities:
             status = "partial"
         else:
             status = "success"
+
+        # Secondary verification never changes prices and never fails the refresh.
+        try:
+            verify.run_all(db, verification_sources(sources), log.id, utcnow())
+        except Exception:  # noqa: BLE001
+            logger.exception("verification step crashed (ignored)")
 
         log.records_fetched, log.records_inserted = fetched, inserted
         log.records_updated, log.records_rejected = updated, rejected
         log.status = status
         log.error_message = "\n".join(notes)[:5000] or None
         log.finished_at = utcnow()
-        db.commit()  # prices + log row in one transaction
+        db.commit()  # prices, source attribution and logs in one transaction
     except Exception as exc:  # noqa: BLE001 - never let the scheduler thread die
         logger.exception("Refresh #%s crashed", log.id)
         db.rollback()

@@ -159,6 +159,41 @@ The dashboard is designed to provide:
 Commodities with no data are shown as "no data" (never zero or guessed), and an MSP is shown only when one
 is on record for the price date.
 
+## Data sources (multi-source collection)
+
+| Priority | Source | Role | Needs |
+|---|---|---|---|
+| 0 | data.gov.in "Current daily price of various commodities from various markets (Mandi)" | Primary | free `DATA_GOV_API_KEY` |
+| 1 | data.gov.in variety-wise daily market prices | Additional | same key; resource id is configurable and unverified |
+| 2 | Original mirror API (`api.dharun.dev`) | Additional (legacy) | nothing |
+| 90 | e-NAM | Verification only, never writes prices | a JSON endpoint you may use (`ENAM_DATA_URL`) |
+| – | Stored history in MySQL | Fallback | nothing: existing rows are never deleted |
+
+How a refresh works: for each of the five commodities the sources are tried in priority order. If one
+fails or has nothing, the next is used automatically (set `MERGE_ALL_SOURCES=true` to collect from all).
+All sources share the same HTTP rules: connect/read timeouts, retries with exponential backoff
+(`Retry-After` honoured), pagination that follows the rows actually returned, and a per-run circuit
+breaker so a dead source is skipped after `SOURCE_TRIP_AFTER` failures in a row. API keys are redacted
+from every log, database row and dashboard message.
+
+Data rules: Rajasthan only; five commodities only; a missing price is stored as missing (NULL), never 0,
+and never replaces a stored price; records are never deleted; the same market/day/variety/grade is one
+record no matter how many sources report it (`record_sources` remembers who reported it). If two sources
+disagree, the lower priority number wins and the disagreement is counted as a conflict. Rows saved before
+this upgrade have no source tag and are shown as "from before source tracking".
+
+The **Data sources & freshness** panel (`GET /api/sources`) shows each source's status, last successful
+fetch, failed requests in the last 24 h, latest price date, per-commodity coverage, the e-NAM
+cross-check, and whether the dashboard is currently serving stored history.
+
+**Test every source and commodity against the real services** (nothing is written without `--store`):
+
+```bash
+python -m scripts.check_sources                    # all sources x all five commodities
+python -m scripts.check_sources --source datagov   # one source
+python -m scripts.check_sources --commodity Gram   # one commodity
+```
+
 ## MSP (Minimum Support Price)
 
 MSP is stored in the `msp_rates` table (created and seeded automatically on startup, or with
