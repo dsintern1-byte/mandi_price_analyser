@@ -21,7 +21,7 @@ class Settings(BaseSettings):
 
     mandi_api_url: str = "https://api.dharun.dev/v1/mandi"
     api_timeout_seconds: int = 30
-    api_page_limit: int = 100
+    api_page_limit: int = 1000  # legacy mirror documents a maximum page size of 1000
     # 1 = exactly what your working fatch_mandi_data.py does (one request per commodity).
     # Raise only after confirming the API supports `offset` (see README, Stage 2 notes).
     api_max_pages: int = 1

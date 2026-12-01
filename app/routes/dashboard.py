@@ -1,6 +1,7 @@
 import csv
 import io
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -13,6 +14,9 @@ from ..scheduler import next_run_time
 from ..services import queries
 from ..services.queries import Filters
 from ..services.source_status import source_status
+from ..services.ingest import run_historical_backfill
+from ..sources.legacy import LegacySource
+from ..services.pdf_report import build_weekly_pdf
 from ..sources.registry import build_sources
 from ..services.validation import ALLOWED_COMMODITIES
 from ..commodities import normalize_commodity
@@ -204,61 +208,28 @@ def weekly_summary(f: Filters = Depends(get_filters), db: Session = Depends(get_
 
 @router.get("/weekly/report.pdf")
 def weekly_report_pdf(f: Filters = Depends(get_filters), db: Session = Depends(get_db)):
-    """Download a movement-focused weekly market report PDF."""
-    try:
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import A4, landscape
-        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        from reportlab.lib.units import mm
-        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-    except ImportError as exc:
-        raise HTTPException(503, "PDF support is unavailable. Install reportlab from requirements.txt.") from exc
-
+    """Download a fully formatted movement-focused weekly market report PDF."""
     summary = queries.weekly_market_report(db, f)
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), rightMargin=14*mm, leftMargin=14*mm, topMargin=14*mm, bottomMargin=14*mm)
-    styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="SmallNote", parent=styles["Normal"], fontSize=8, leading=11, textColor=colors.HexColor("#555555")))
-    styles.add(ParagraphStyle(name="SectionHead", parent=styles["Heading2"], textColor=colors.HexColor("#176b46"), spaceBefore=10, spaceAfter=5))
-    story = [Paragraph("MandiLens | Weekly Market Movement Report", styles["Title"]),
-             Paragraph(f'Reporting period: {summary.get("period_start") or "No data"} to {summary.get("period_end") or "—"}', styles["Normal"]),
-             Paragraph(f'Comparison period: {summary.get("previous_start") or "—"} to {summary.get("previous_end") or "—"}', styles["Normal"]), Spacer(1, 8)]
-    rows = [["Commodity", "Current avg (₹/qtl)", "Previous avg (₹/qtl)", "Change (₹)", "Change (%)", "Direction", "Markets", "Records"]]
-    for r in summary.get("rows", []):
-        change = r.get("change_rupees")
-        direction = {
-            "insufficient_comparison_data": "No comparison",
-            "increased": "Rising",
-            "decreased": "Falling",
-            "unchanged": "Unchanged",
-        }.get(r.get("direction"), "—")
-        rows.append([Paragraph(str(r["commodity"]), styles["Normal"]),
-                     Paragraph(f'{r["weekly_average"]:,.2f}' if r.get("weekly_average") is not None else "—", styles["Normal"]),
-                     Paragraph(f'{r["previous_average"]:,.2f}' if r.get("previous_average") is not None else "—", styles["Normal"]),
-                     Paragraph(f'{change:+,.2f}' if change is not None else "—", styles["Normal"]),
-                     Paragraph(f'{r["change_pct"]:+.2f}%' if r.get("change_pct") is not None else "—", styles["Normal"]),
-                     Paragraph(direction, styles["Normal"]),
-                     Paragraph(str(r.get("markets", 0)), styles["Normal"]),
-                     Paragraph(str(r.get("records", 0)), styles["Normal"])])
-    table = Table(rows, repeatRows=1, colWidths=[26*mm, 34*mm, 34*mm, 22*mm, 20*mm, 27*mm, 16*mm, 16*mm])
-    table.setStyle(TableStyle([("BACKGROUND", (0,0),(-1,0),colors.HexColor("#176b46")), ("TEXTCOLOR",(0,0),(-1,0),colors.white),
-        ("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"), ("GRID",(0,0),(-1,-1),0.4,colors.HexColor("#d4ded8")),
-        ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f4f8f5")]), ("VALIGN",(0,0),(-1,-1),"MIDDLE"), ("PADDING",(0,0),(-1,-1),5)]))
-    story.extend([table, Spacer(1, 10), Paragraph("Weekly highlights", styles["SectionHead"] )])
-    points = summary.get("summary_points") or []
-    if points:
-        for point in points:
-            story.append(Paragraph("• " + point.get("text", ""), styles["Normal"]))
-    else:
-        story.append(Paragraph("No movement highlights could be calculated from the available records.", styles["Normal"]))
-    missing_comparisons = [r for r in summary.get("rows", []) if not r.get("comparison_available")]
-    if missing_comparisons:
-        missing_names = ", ".join(r["commodity"] for r in missing_comparisons)
-        story.append(Paragraph("Comparison data is unavailable for: " + missing_names + ". The database needs modal-price records in the comparison-period date range before weekly movement can be calculated.", styles["SmallNote"]))
-    story.extend([Spacer(1, 6), Paragraph("Market interpretation", styles["SectionHead"]),
-        Paragraph("Price increases or decreases may be influenced by arrivals and local supply, buyer demand, seasonality, weather, transport or trading conditions. These are possible factors to investigate, not causes confirmed by the price data in this report.", styles["SmallNote"]),
-        Spacer(1, 5), Paragraph(summary.get("note", "Movement calculations are based on stored records."), styles["SmallNote"]),
-        Paragraph("Source basis: MandiLens stored mandi modal-price records. Coverage and reporting dates may vary by market; missing comparison periods are shown as unavailable rather than estimated.", styles["SmallNote"] )])
-    doc.build(story)
-    name = f'mandilens_weekly_movement_report_{summary.get("period_end") or "no-data"}.pdf'
-    return Response(content=buf.getvalue(), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+    pdf_bytes = build_weekly_pdf(summary, f)
+    name = f'mandilens_weekly_market_report_{summary.get("period_end") or "no-data"}.pdf'
+    return Response(content=pdf_bytes, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.post("/history/backfill")
+def history_backfill(
+    date_from: date = Query(..., description="Start date (within the mirror's rolling 30-day window)"),
+    date_to: date = Query(..., description="End date (inclusive)"),
+):
+    """Import real historical daily observations from the mirror's documented date endpoint."""
+    from datetime import timedelta
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    if not settings.legacy_source_enabled:
+        raise HTTPException(503, "Historical backfill requires the legacy mirror source; enable LEGACY_SOURCE_ENABLED.")
+    if date_from > date_to:
+        raise HTTPException(422, "date_from must be on or before date_to")
+    if date_to > today:
+        raise HTTPException(422, "date_to cannot be in the future")
+    if date_from < today - timedelta(days=29):
+        raise HTTPException(422, "The configured historical source only retains the last 30 days; choose a newer date range.")
+    return run_historical_backfill(date_from, date_to, source=LegacySource())

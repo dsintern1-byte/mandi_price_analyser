@@ -154,14 +154,46 @@ function Monitoring({ refreshKey, freshness, onRefresh, refreshing }) {
 }
 function Reports({ filters }) {
   const weekly = useLoad("/api/weekly/summary", filters, []);
+  const [backfilling, setBackfilling] = useState(false);
+  const [backfillMessage, setBackfillMessage] = useState("");
   const pdfUrl = exportUrl(filters).replace("/api/export/csv", "/api/weekly/report.pdf");
   const kinds = [["commodity_summary", "Commodity summary", "A latest-price snapshot across all supported crops."], ["district_analysis", "District analysis", "District-wise price and market coverage."], ["msp", "MSP comparison", "Modal prices compared with applicable MSP."], ["history", "Price history", "Historical price records for the selected filters."]];
   const rows = weekly.data?.rows || [];
+  async function backfillHistory() {
+    setBackfilling(true); setBackfillMessage("");
+    try {
+      const end = new Date();
+      const start = new Date(end); start.setDate(start.getDate() - 13);
+      const iso = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+      const result = await post("/api/history/backfill", { date_from: iso(start), date_to: iso(end) });
+      setBackfillMessage(`Historical collection ${result.status}: ${number(result.records_inserted)} new records, ${number(result.records_already_stored)} already stored, ${number(result.records_rejected)} rejected, ${number(result.failed_requests)} failed requests.`);
+      weekly.reload();
+    } catch (e) { setBackfillMessage(`Historical collection failed: ${e.message}`); }
+    finally { setBackfilling(false); }
+  }
+  const chartRows = rows.filter((r) => r.comparison_available);
   return <><SectionTitle eyebrow="DATA EXPORTS" title="Reports & downloads" detail="Generate downloadable reports and weekly market intelligence."/>
-    <Panel title="Weekly market intelligence" subtitle={`${weekly.data?.period_start || "—"} to ${weekly.data?.period_end || "—"} · Average modal price (₹/quintal)`} action={<a className="button button-primary" href={pdfUrl} download="MandiLens_weekly_report.pdf">Download Weekly Report PDF ↓</a>}>
+    <Panel title="Weekly market intelligence" subtitle={`Current: ${weekly.data?.period_start || "—"} to ${weekly.data?.period_end || "—"} · Previous: ${weekly.data?.previous_start || "—"} to ${weekly.data?.previous_end || "—"}`} action={<a className="button button-primary" href={pdfUrl} download="MandiLens_weekly_report.pdf">Download Weekly Report PDF ↓</a>}>
       <StateMessage loading={weekly.loading && !weekly.data} error={weekly.error} onRetry={weekly.reload}/>
-      {weekly.data && <><div className="table-scroll"><table><thead><tr><th>Commodity</th><th>Weekly average</th><th>Previous week</th><th>Change</th><th>Markets</th><th>Records</th></tr></thead><tbody>{rows.map(r=><tr key={r.commodity}><td className="strong-cell">{r.commodity}</td><td>{money(r.weekly_average)}</td><td>{money(r.previous_average)}</td><td className={Number(r.change_pct)>=0?"positive":"negative"}>{pct(r.change_pct)}</td><td>{number(r.markets)}</td><td>{number(r.records)}</td></tr>)}</tbody></table></div>
-      <div className="metric-grid four" style={{marginTop:16}}>{[["Largest increase (₹)",weekly.data.largest_increase],["Largest decrease (₹)",weekly.data.largest_decrease],["Largest increase (%)",weekly.data.most_increased_pct],["Largest decrease (%)",weekly.data.most_decreased_pct]].map(([label,r])=><Metric key={label} label={label} value={r?.commodity || "—"} hint={r?.change_rupees!=null?`${r.change_rupees>0?"+":""}${money(r.change_rupees)} · ${pct(r.change_pct)}`:"No comparable data"}/>)}</div>{weekly.data.summary_points?.length>0 && <div style={{marginTop:12}}><strong>Weekly highlights</strong><ul>{weekly.data.summary_points.map((p,i)=><li key={i}>{p.text}</li>)}</ul></div>}<p className="panel-note">{weekly.data.note}</p></>}
+      {weekly.data && <>
+        <div className="metric-grid four">
+          <Metric label="Records this week" value={number(weekly.data.coverage?.records)} hint={`${number(weekly.data.coverage?.districts)} districts · ${number(weekly.data.coverage?.markets)} mandis`}/>
+          <Metric label="Rising commodities" value={number(weekly.data.rising_commodities?.length || 0)} hint={(weekly.data.rising_commodities || []).join(", ") || "None identified"}/>
+          <Metric label="Falling commodities" value={number(weekly.data.falling_commodities?.length || 0)} hint={(weekly.data.falling_commodities || []).join(", ") || "None identified"}/>
+          <Metric label="Stable commodities" value={number(weekly.data.stable_commodities?.length || 0)} hint={(weekly.data.stable_commodities || []).map(r => r.commodity).join(", ") || "None identified"}/>
+        </div>
+        <div className="table-scroll" style={{marginTop:16}}><table><thead><tr><th>Commodity</th><th>Previous Week Avg</th><th>Current Week Avg</th><th>Change (₹/Qtl)</th><th>Change (%)</th><th>Trend</th></tr></thead><tbody>{rows.map(r=><tr key={r.commodity}><td className="strong-cell">{r.commodity}</td><td>{money(r.previous_average)}</td><td>{money(r.weekly_average)}</td><td>{r.change_rupees == null ? "Insufficient Data" : `${r.change_rupees > 0 ? "+" : ""}${money(r.change_rupees)}`}</td><td>{r.change_pct == null ? "Insufficient Data" : pct(r.change_pct)}</td><td>{({increased:"Rising",decreased:"Falling",stable:"Stable",insufficient_comparison_data:"Insufficient Data"})[r.direction] || "Insufficient Data"}</td></tr>)}</tbody></table></div>
+        {chartRows.length > 0 && <div className="chart-grid" style={{marginTop:18}}>
+          <Panel title="Previous vs current week" subtitle="Average modal price · ₹ per quintal"><div className="chart-area"><ResponsiveContainer width="100%" height="100%"><BarChart data={chartRows} margin={{top:8,right:12,left:4,bottom:4}}><CartesianGrid strokeDasharray="3 5" vertical={false}/><XAxis dataKey="commodity"/><YAxis/><Tooltip formatter={(v)=>money(v)}/><Legend/><Bar dataKey="previous_average" name="Previous week" fill="#9aa9a0" radius={[4,4,0,0]}/><Bar dataKey="weekly_average" name="Current week" fill="#1d754b" radius={[4,4,0,0]}/></BarChart></ResponsiveContainer></div></Panel>
+          <Panel title="Commodity-wise weekly movement" subtitle="Percentage change from previous week"><div className="chart-area"><ResponsiveContainer width="100%" height="100%"><BarChart data={chartRows} margin={{top:8,right:12,left:4,bottom:4}}><CartesianGrid strokeDasharray="3 5" vertical={false}/><XAxis dataKey="commodity"/><YAxis tickFormatter={(v)=>`${v}%`}/><Tooltip formatter={(v)=>v == null ? "Insufficient Data" : `${Number(v).toFixed(2)}%`}/><Bar dataKey="change_pct" name="Change (%)" radius={[4,4,0,0]}>{chartRows.map((r)=> <Cell key={r.commodity} fill={r.change_pct >= 0 ? "#1d754b" : "#c45a4d"}/>)}</Bar></BarChart></ResponsiveContainer></div></Panel>
+        </div>}
+        <div className="metric-grid four" style={{marginTop:16}}>{[["Biggest increase (₹)",weekly.data.largest_increase,"change_rupees"],["Biggest decrease (₹)",weekly.data.largest_decrease,"change_rupees"],["Biggest increase (%)",weekly.data.most_increased_pct,"change_pct"],["Biggest decrease (%)",weekly.data.most_decreased_pct,"change_pct"]].map(([label,r,field])=><Metric key={label} label={label} value={r?.commodity || "—"} hint={r?.[field] != null ? `${r[field] > 0 ? "+" : ""}${field === "change_pct" ? `${Number(r[field]).toFixed(2)}%` : money(r[field])}` : "No comparable data"}/>)}</div>
+        {weekly.data.summary_points?.length>0 && <div style={{marginTop:12}}><strong>Verified observations from stored prices</strong><ul>{weekly.data.summary_points.map((p,i)=><li key={i}>{p.text}</li>)}</ul></div>}
+        <p className="panel-note">{weekly.data.note}</p>
+        <p className="panel-note">Possible factors only: arrivals and supply, demand, seasonal/harvest conditions, weather, MSP procurement, and transport. The stored price data does not verify these as causes.</p>
+        <p className="panel-note">Coverage: {number(weekly.data.coverage?.records)} records across {number(weekly.data.coverage?.districts)} districts and {number(weekly.data.coverage?.markets)} mandis. The source API backfill is limited to its documented rolling 30-day retention window.</p>
+      </>}
+      <div className="export-summary" style={{marginTop:16}}><div><strong>Historical data collection</strong><p>Collect actual daily records for the most recent 14 calendar days from the configured historical mirror.</p><small>No sample prices are generated; existing historical observations are not overwritten.</small>{backfillMessage && <p className="panel-note">{backfillMessage}</p>}</div><button className="button button-primary" onClick={backfillHistory} disabled={backfilling}>{backfilling ? "Collecting history…" : "Backfill last 14 days ↻"}</button></div>
     </Panel>
     <div className="report-grid">{kinds.map(([kind, title, desc]) => <div className="report-card" key={kind}><div className="report-icon">⇩</div><h3>{title}</h3><p>{desc}</p><a className="button button-primary" href={`${exportUrl(filters).replace("/api/export/csv", "/api/export/report")}${exportUrl(filters).includes("?") ? "&" : "?"}kind=${kind}`} download>Download CSV <span>↗</span></a></div>)}</div><Panel title="Custom filtered price export" subtitle="Export all price rows matching the active filters"><div className="export-summary"><div><strong>Current selection</strong><p>{filters.commodity || "All commodities"} · {filters.district || "All districts"} · {filters.market || "All mandis"}</p><small>{filters.date_from || "Any start date"} to {filters.date_to || "Latest available"}</small></div><a className="button button-primary" href={exportUrl(filters)} download>Export price records ↓</a></div></Panel></>;
 }

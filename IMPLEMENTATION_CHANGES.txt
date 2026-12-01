@@ -1,0 +1,23 @@
+Modified files:
+  README.md
+  tests/test_api_client.py
+  tests/test_stage5.py
+  tests/test_analytics.py
+  tests/test_ingest.py
+  tests/test_endpoints.py
+  app/config.py
+  app/routes/dashboard.py
+  app/services/api_client.py
+  app/services/queries.py
+  app/services/ingest.py
+  app/sources/legacy.py
+  frontend/src/App.jsx
+  frontend/src/styles.css
+
+New files:
+  app/services/pdf_report.py
+  app/assets/DejaVuSans-Bold.ttf
+  app/assets/DejaVu-LICENSE.txt
+  app/assets/DejaVuSans.ttf
+
+Database: no new columns or tables required; existing mandi_prices, fetch_logs, source_fetch_logs, and record_sources tables are reused.

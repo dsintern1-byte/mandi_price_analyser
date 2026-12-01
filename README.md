@@ -238,6 +238,9 @@ procurement; mandi prices are shown against it for reference.
 | `GET /api/export/csv` | CSV export of the current filters |
 | `GET /api/freshness`, `/api/refresh/status`, `/api/fetch-logs` | Data freshness and refresh history |
 | `POST /api/refresh` | Manual refresh (409 if one is running, 429 during the cooldown) |
+| `POST /api/history/backfill?date_from=YYYY-MM-DD&date_to=YYYY-MM-DD` | Insert-only historical backfill from the legacy mirror (rolling 30-day window) |
+| `GET /api/weekly/summary` | Current 7-calendar-day vs preceding 7-calendar-day commodity movement and coverage |
+| `GET /api/weekly/report.pdf` | Download the landscape Weekly Market Report PDF |
 
 ## Testing
 
@@ -306,3 +309,18 @@ For same-origin production hosting, leave `VITE_API_BASE_URL` empty. For a separ
 - CSV report downloads
 
 All dashboard data is loaded from the existing `/api/*` endpoints. The UI does not substitute invented market prices for unavailable backend data.
+
+
+## Historical backfill and weekly reporting
+
+The primary data.gov.in resource configured above is a **current daily** mandi-price feed. It is not treated as a guaranteed historical range API. The configured legacy mirror (`api.dharun.dev`) documents a `date=YYYY-MM-DD` query for individual dates within its rolling **last 30 days**. MandiLens therefore backfills history from that mirror one date and commodity at a time; it does not invent records and it cannot retrieve dates older than the provider's retention window. Existing rows are insert-only during this backfill: a duplicate record hash is counted as already stored and its saved prices are not changed.
+
+Use the Reports page's **Backfill last 14 days** action, or call the API directly:
+
+```powershell
+curl -X POST "http://127.0.0.1:8000/api/history/backfill?date_from=2026-11-18&date_to=2026-12-01"
+```
+
+The endpoint accepts an inclusive date range no older than 30 days and no later than today. It queries the configured mirror, validates each response against the requested date, Rajasthan, and the requested commodity, records per-source collection logs, and continues after individual request failures. For a complete weekly comparison, collect at least 14 consecutive calendar days. The weekly report anchors its current seven-day window to the latest stored date in the selected scope and compares it with the immediately preceding seven calendar days. Missing period averages are labelled as insufficient data; no dates are filled or interpolated.
+
+`reportlab` is required for PDF generation and is included in `requirements.txt`. The PDF embeds the bundled DejaVu Sans font so the rupee symbol renders consistently.

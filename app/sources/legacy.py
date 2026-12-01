@@ -18,11 +18,19 @@ class LegacySource(Source):
         return (True, "") if self.enabled else (False, "disabled in settings")
 
     def fetch(self, state: str, commodity_name: str) -> SourceResult:
+        return self._fetch(state, commodity_name, market_date=None)
+
+    def fetch_for_date(self, state: str, commodity_name: str, market_date) -> SourceResult:
+        """Fetch one historical date; the mirror documents a rolling 30-day window."""
+        return self._fetch(state, commodity_name, market_date=market_date)
+
+    def _fetch(self, state: str, commodity_name: str, market_date=None) -> SourceResult:
         if self.client is None:
             self.client = MandiApiClient()
         result = SourceResult(requests=1)
         try:
-            got = self.client.fetch(state, commodity_name)
+            got = (self.client.fetch(state, commodity_name) if market_date is None
+                   else self.client.fetch(state, commodity_name, market_date=market_date))
         except ApiError as exc:
             result.failed_requests = 1
             if str(exc).startswith("request failed"):

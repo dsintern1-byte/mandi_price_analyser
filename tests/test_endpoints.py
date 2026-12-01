@@ -60,3 +60,24 @@ def test_empty_database_endpoints(client):
     assert client.get("/api/stats").json()["total_records"] == 0
     assert client.get("/api/refresh/status").json()["last_refresh"] is None
     assert client.get("/api/fetch-logs").json() == []
+
+
+def test_weekly_pdf_endpoint_returns_pdf(client):
+    response = client.get("/api/weekly/report.pdf")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/pdf")
+    assert response.content.startswith(b"%PDF")
+
+
+def test_historical_backfill_endpoint_validates_30_day_window(client, monkeypatch):
+    from datetime import date, timedelta
+    from app.routes import dashboard
+    monkeypatch.setattr(dashboard, "run_historical_backfill",
+        lambda start, end, source=None: {"status": "success", "date_from": start.isoformat(), "date_to": end.isoformat()})
+    today = date.today()
+    good = client.post(f"/api/history/backfill?date_from={today - timedelta(days=1)}&date_to={today}")
+    assert good.status_code == 200 and good.json()["status"] == "success"
+    too_old = client.post(f"/api/history/backfill?date_from={today - timedelta(days=30)}&date_to={today}")
+    assert too_old.status_code == 422
+    future = client.post(f"/api/history/backfill?date_from={today}&date_to={today + timedelta(days=1)}")
+    assert future.status_code == 422

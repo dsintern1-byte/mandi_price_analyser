@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -257,11 +258,12 @@ def _source_log(db, run_id, source: str, commodity: str, status: str, started, f
         run_id=run_id, source=source, commodity=commodity, status=status,
         requests=got.requests if got else 0, failed_requests=got.failed_requests if got else 0,
         pages=got.pages if got else 0,
-        records_fetched=got.fetched if got else 0, records_valid=len(got.rows) if got else 0,
-        records_rejected=got.rejected if got else 0,
+        records_fetched=(getattr(got, "fetched", len(getattr(got, "records", []))) if got else 0),
+        records_valid=(len(getattr(got, "rows", getattr(got, "records", []))) if got else 0),
+        records_rejected=stats.get("rejected", getattr(got, "rejected", 0) if got else 0),
         records_inserted=stats.get("inserted", 0), records_updated=stats.get("updated", 0),
         conflicts=stats.get("conflicts", 0), latest_price_date=stats.get("latest_date"),
-        error_message=(error or (got.error if got else None)), started_at=started, finished_at=finished))
+        error_message=(error or (getattr(got, "error", None) if got else None)), started_at=started, finished_at=finished))
 
 
 def _run(trigger: str, sources: list[Source], session_factory) -> dict:
@@ -367,3 +369,114 @@ def _run(trigger: str, sources: list[Source], session_factory) -> dict:
     db.close()
     logger.info("Refresh #%s finished: %s", out["id"], out)
     return out
+
+
+def insert_historical_prices(db, rows: list[dict], now: datetime, source: str = "legacy",
+                            priority: int = 2) -> dict:
+    """Insert historical observations only. Existing rows are never updated by backfills."""
+    out = {"inserted": 0, "existing": 0}
+    if not rows:
+        return out
+    hashes = list(dict.fromkeys(r["record_hash"] for r in rows))
+    existing = set()
+    for i in range(0, len(hashes), CHUNK):
+        existing.update(db.execute(
+            select(MandiPrice.record_hash).where(MandiPrice.record_hash.in_(hashes[i:i + CHUNK]))
+        ).scalars())
+    for row in rows:
+        if row["record_hash"] in existing:
+            out["existing"] += 1
+            continue
+        obj = MandiPrice(**row, fetched_at=now, updated_at=now)
+        db.add(obj)
+        db.flush()
+        db.add(RecordSource(price_id=obj.id, source=source, priority=priority,
+                            first_seen_at=now, last_seen_at=now))
+        existing.add(row["record_hash"])
+        out["inserted"] += 1
+    return out
+
+
+def run_historical_backfill(date_from, date_to, session_factory=SessionLocal, source=None) -> dict:
+    """Backfill a date range from the documented date-query legacy mirror (last 30 days).
+
+    This deliberately uses insert-only writes: a historical API response cannot alter a
+    previously stored observation. Empty dates remain empty; no values are synthesized.
+    """
+    from datetime import timedelta
+    from ..sources.legacy import LegacySource
+
+    if not _refresh_lock.acquire(blocking=False):
+        return {"status": "busy", "error": "Another data collection job is running."}
+    db = session_factory()
+    now = utcnow()
+    log = FetchLog(trigger_source="backfill", status="running", started_at=now)
+    db.add(log); db.commit()
+    source = source or LegacySource(enabled=True)
+    fetched = inserted = existing = rejected = failed = empty_days = 0
+    india_today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    errors = []
+    try:
+        day = date_from
+        while day <= date_to:
+            for commodity in COMMODITIES:
+                started = utcnow(); got = None; rows = []; samples = []
+                try:
+                    got = source.fetch_for_date(settings.target_state, commodity, day)
+                    fetched += len(got.records)
+                    for raw in got.records:
+                        row, reason = validate_record(raw, expected_state=settings.target_state,
+                                                      expected_commodity=commodity, today=india_today)
+                        if row is None or row["price_date"] != day:
+                            rejected += 1
+                            if len(samples) < MAX_REJECT_SAMPLES:
+                                samples.append(reason or f"record date did not match requested {day}")
+                            continue
+                        rows.append(row)
+                    stats = insert_historical_prices(db, rows, utcnow(), source=source.name,
+                                                     priority=source.priority)
+                    inserted += stats["inserted"]; existing += stats["existing"]
+                    status = "ok" if rows else "empty"
+                    if not rows:
+                        empty_days += 1
+                    _source_log(db, log.id, source.name, commodity, status, started, utcnow(),
+                                got=got, stats={"inserted": stats["inserted"], "valid": len(rows),
+                                               "rejected": max(0, len(got.records) - len(rows)),
+                                               "latest_date": day if rows else None},
+                                error="; ".join(samples) if samples else None)
+                    db.commit()  # keep each date/commodity batch durable; do not hold a long transaction
+                except Exception as exc:  # continue other dates/commodities after an API failure
+                    db.rollback()
+                    failed += 1
+                    if got is None:
+                        got = SourceResult(failed_requests=1)
+                    message = redact(exc)
+                    errors.append(f"{day} {commodity}: {message}")
+                    logger.exception("Historical backfill failed for %s on %s", commodity, day)
+                    _source_log(db, log.id, source.name, commodity, "failed", started, utcnow(),
+                                got=got, error=message)
+                    db.commit()
+            day += timedelta(days=1)
+        log.records_fetched = fetched
+        log.records_inserted = inserted
+        log.records_updated = 0
+        log.records_rejected = rejected
+        log.finished_at = utcnow()
+        log.status = "failed" if failed and not fetched else "partial" if failed else "success"
+        log.error_message = ("\n".join(errors[:20]) if errors else
+                             f"{empty_days} date/commodity combinations returned no published records; no records were fabricated.")
+        db.commit()
+        logger.info("Historical backfill %s..%s: fetched=%s inserted=%s existing=%s rejected=%s failed=%s",
+                    date_from, date_to, fetched, inserted, existing, rejected, failed)
+        return {"id": log.id, "status": log.status, "date_from": date_from.isoformat(),
+                "date_to": date_to.isoformat(), "records_fetched": fetched,
+                "records_inserted": inserted, "records_already_stored": existing,
+                "records_rejected": rejected, "failed_requests": failed,
+                "empty_combinations": empty_days, "error_message": log.error_message}
+    except Exception:
+        db.rollback()
+        logger.exception("Historical backfill crashed")
+        raise
+    finally:
+        db.close()
+        _refresh_lock.release()

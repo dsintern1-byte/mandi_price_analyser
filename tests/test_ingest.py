@@ -123,3 +123,26 @@ def test_concurrent_refresh_is_refused(session_factory):
     finally:
         ingest._refresh_lock.release()
     assert not ingest.is_refresh_running()
+
+
+def test_historical_backfill_is_insert_only_and_does_not_overwrite(session_factory):
+    from datetime import date
+    today = date.today().isoformat()
+    original = rec(date=today, modal=2800)
+    ingest.run_refresh("cli", FakeClient({"Wheat": [original]}), session_factory)
+
+    class HistoricalSource:
+        name = "legacy"
+        priority = 2
+        def fetch_for_date(self, state, commodity, market_date):
+            if commodity == "Wheat":
+                return type("Result", (), {"records": [rec(date=market_date.isoformat(), modal=3100)],
+                                            "requests": 1, "failed_requests": 0, "pages": 1, "warnings": []})()
+            return type("Result", (), {"records": [], "requests": 1, "failed_requests": 0, "pages": 1, "warnings": []})()
+
+    out = ingest.run_historical_backfill(date.today(), date.today(), session_factory, HistoricalSource())
+    assert out["status"] == "success" and out["records_already_stored"] == 1
+    with session_factory() as db:
+        row = db.execute(select(MandiPrice).where(MandiPrice.commodity == "Wheat")).scalar_one()
+        assert float(row.modal_price) == 2800.0
+        assert db.scalar(select(func.count(MandiPrice.id))) == 1

@@ -253,3 +253,6 @@ td { padding: 14px 15px; }
   .page-content { padding: 13px 9px; }
   .commodity-cards { grid-template-columns: 1fr 1fr; }
 }
+
+.chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;min-width:0}
+@media(max-width:900px){.chart-grid{grid-template-columns:1fr}}

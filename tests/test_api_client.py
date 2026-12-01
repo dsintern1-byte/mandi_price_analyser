@@ -74,3 +74,10 @@ def test_first_page_failures_raise_api_error(resp):
     c, _ = client([resp])
     with pytest.raises(ApiError):
         c.fetch("Rajasthan", "Wheat")
+
+
+def test_explicit_date_is_sent_to_historical_endpoint():
+    from datetime import date
+    c, s = client([FakeResponse({"data": [{"arrival_date": "01/12/2026"}]})], max_pages=1)
+    c.fetch("Rajasthan", "Wheat", market_date=date(2026, 12, 1))
+    assert s.calls[0]["date"] == "2026-12-01"

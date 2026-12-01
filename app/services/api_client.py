@@ -46,8 +46,10 @@ class MandiApiClient:
         self.max_pages = max(1, max_pages or settings.api_max_pages)
         self.session = session or build_session(settings.api_retries)
 
-    def _get_page(self, state: str, commodity: str, page: int) -> list[dict]:
+    def _get_page(self, state: str, commodity: str, page: int, market_date=None) -> list[dict]:
         params = {"state": state, "commodity": commodity, "limit": self.limit}
+        if market_date is not None:
+            params["date"] = market_date.isoformat() if hasattr(market_date, "isoformat") else str(market_date)
         if page > 0:  # first request stays identical to your proven fatch_mandi_data.py call
             params["offset"] = page * self.limit
         try:
@@ -64,12 +66,13 @@ class MandiApiClient:
             raise ApiError(f"unexpected response shape (top-level: {keys})")
         return payload["data"]
 
-    def fetch(self, state: str, commodity: str) -> FetchResult:
+    def fetch(self, state: str, commodity: str, market_date=None) -> FetchResult:
+        """Fetch the latest feed, or one explicit date (mirror retains the last 30 days)."""
         result = FetchResult()
         previous: list[dict] | None = None
         for page in range(self.max_pages):
             try:
-                batch = self._get_page(state, commodity, page)
+                batch = self._get_page(state, commodity, page, market_date=market_date)
             except ApiError as exc:
                 if page == 0:
                     raise  # nothing usable at all -> caller records a failure

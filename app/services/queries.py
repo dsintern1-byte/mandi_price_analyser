@@ -8,7 +8,7 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from ..commodities import BY_NAME, COMMODITY_NAMES, label_for
-from ..models import FetchLog, MandiPrice
+from ..models import FetchLog, MandiPrice, RecordSource
 from . import analytics
 from .ingest import utcnow
 from .msp import MspTable, load_msp_table
@@ -595,9 +595,10 @@ def weekly_market_report(db: Session, f: Filters, end_date: date | None = None) 
     calendar days. The output emphasizes rupee and percentage movements rather
     than ranking commodities by their absolute price levels.
     """
+    base = _without_commodity(f)
     latest = end_date or db.scalar(
         select(func.max(MandiPrice.price_date)).where(
-            *_conds(f, use_from=False, use_to=False)
+            *_conds(base, use_from=False, use_to=False)
         )
     )
     if latest is None:
@@ -606,15 +607,17 @@ def weekly_market_report(db: Session, f: Filters, end_date: date | None = None) 
             "previous_start": None, "previous_end": None,
             "rows": [], "largest_increase": None, "largest_decrease": None,
             "most_increased_pct": None, "most_decreased_pct": None,
-            "stable_commodities": [], "summary_points": [],
-            "note": "No price records available for the selected scope.",
+            "stable_commodities": [], "rising_commodities": [], "falling_commodities": [],
+            "coverage": {"records": 0, "districts": 0, "markets": 0, "commodities": 0,
+                         "top_districts": [], "top_markets": [], "sources": []},
+            "previous_coverage": {"records": 0, "districts": 0, "markets": 0, "commodities": 0},
+            "summary_points": [], "note": "No price records available for the selected scope.",
         }
 
     end = latest
     start = end - timedelta(days=6)
     prev_end = start - timedelta(days=1)
     prev_start = prev_end - timedelta(days=6)
-    base = _without_commodity(f)
     out: list[dict] = []
 
     def avg_for(commodity: str, period_start: date, period_end: date):
@@ -669,28 +672,30 @@ def weekly_market_report(db: Session, f: Filters, end_date: date | None = None) 
     largest_increase = max(increases, key=lambda r: r["change_rupees"]) if increases else None
     largest_decrease = min(decreases, key=lambda r: r["change_rupees"]) if decreases else None
     most_increased_pct = max(
-        (r for r in comparable if r["change_pct"] is not None),
+        (r for r in increases if r["change_pct"] is not None),
         key=lambda r: r["change_pct"], default=None,
     )
     most_decreased_pct = min(
-        (r for r in comparable if r["change_pct"] is not None),
+        (r for r in decreases if r["change_pct"] is not None),
         key=lambda r: r["change_pct"], default=None,
     )
 
     summary_points = []
     if largest_increase:
+        pct_label = (f' ({largest_increase["change_pct"]:+.2f}%)'
+                     if largest_increase["change_pct"] is not None else " (percentage unavailable)")
         summary_points.append({
             "type": "increase", "commodity": largest_increase["commodity"],
             "text": (f'{largest_increase["commodity"]} increased by '
-                     f'₹{largest_increase["change_rupees"]:,.2f}/quintal '
-                     f'({largest_increase["change_pct"]:+.2f}%) compared with the previous period.'),
+                     f'₹{largest_increase["change_rupees"]:,.2f}/quintal{pct_label} compared with the previous period.'),
         })
     if largest_decrease:
+        pct_label = (f' ({largest_decrease["change_pct"]:+.2f}%)'
+                     if largest_decrease["change_pct"] is not None else " (percentage unavailable)")
         summary_points.append({
             "type": "decrease", "commodity": largest_decrease["commodity"],
             "text": (f'{largest_decrease["commodity"]} decreased by '
-                     f'₹{abs(largest_decrease["change_rupees"]):,.2f}/quintal '
-                     f'({largest_decrease["change_pct"]:+.2f}%) compared with the previous period.'),
+                     f'₹{abs(largest_decrease["change_rupees"]):,.2f}/quintal{pct_label} compared with the previous period.'),
         })
     if stable:
         summary_points.append({
@@ -703,14 +708,58 @@ def weekly_market_report(db: Session, f: Filters, end_date: date | None = None) 
             "type": "data_limit", "text": "Insufficient previous-period records to calculate weekly movements.",
         })
 
+    period_conds = [*_conds(base, use_from=False, use_to=False),
+                    MandiPrice.price_date >= start, MandiPrice.price_date <= end]
+    coverage = db.execute(select(
+        func.count(MandiPrice.id), func.count(func.distinct(MandiPrice.district)),
+        func.count(func.distinct(MandiPrice.market)), func.count(func.distinct(MandiPrice.commodity)),
+    ).where(*period_conds)).one()
+    previous_period_conds = [*_conds(base, use_from=False, use_to=False),
+                             MandiPrice.price_date >= prev_start, MandiPrice.price_date <= prev_end]
+    previous_coverage_row = db.execute(select(
+        func.count(MandiPrice.id), func.count(func.distinct(MandiPrice.district)),
+        func.count(func.distinct(MandiPrice.market)), func.count(func.distinct(MandiPrice.commodity)),
+    ).where(*previous_period_conds)).one()
+    previous_coverage = {"records": int(previous_coverage_row[0] or 0),
+                         "districts": int(previous_coverage_row[1] or 0),
+                         "markets": int(previous_coverage_row[2] or 0),
+                         "commodities": int(previous_coverage_row[3] or 0)}
+    district_rows = db.execute(
+        select(MandiPrice.district, func.count(MandiPrice.id).label("n"))
+        .where(*period_conds).group_by(MandiPrice.district).order_by(func.count(MandiPrice.id).desc()).limit(10)
+    ).all()
+    market_rows = db.execute(
+        select(MandiPrice.market, MandiPrice.district, func.count(MandiPrice.id).label("n"))
+        .where(*period_conds).group_by(MandiPrice.market, MandiPrice.district)
+        .order_by(func.count(MandiPrice.id).desc()).limit(10)
+    ).all()
+    source_rows = db.execute(
+        select(RecordSource.source, func.count(func.distinct(RecordSource.price_id)))
+        .join(MandiPrice, MandiPrice.id == RecordSource.price_id)
+        .where(*period_conds).group_by(RecordSource.source)
+    ).all()
+    tracked = db.scalar(select(func.count(func.distinct(RecordSource.price_id)))
+        .join(MandiPrice, MandiPrice.id == RecordSource.price_id).where(*period_conds)) or 0
+    source_coverage = [{"source": name, "records": int(n or 0)} for name, n in source_rows]
+    if int(coverage[0] or 0) > int(tracked):
+        source_coverage.append({"source": "untracked legacy records", "records": int(coverage[0] or 0) - int(tracked)})
+
     return {
         "period_start": start.isoformat(), "period_end": end.isoformat(),
         "previous_start": prev_start.isoformat(), "previous_end": prev_end.isoformat(),
-        "rows": out, "largest_increase": largest_increase,
+        "coverage": {"records": int(coverage[0] or 0), "districts": int(coverage[1] or 0),
+                     "markets": int(coverage[2] or 0), "commodities": int(coverage[3] or 0),
+                     "top_districts": [{"district": d, "records": int(n)} for d, n in district_rows],
+                     "top_markets": [{"market": m, "district": d, "records": int(n)} for m, d, n in market_rows],
+                     "sources": source_coverage},
+        "previous_coverage": previous_coverage,
+        "rows": out, "rising_commodities": [r["commodity"] for r in increases],
+        "falling_commodities": [r["commodity"] for r in decreases],
+        "stable_commodities": stable, "largest_increase": largest_increase,
         "largest_decrease": largest_decrease,
         "most_increased_pct": most_increased_pct,
         "most_decreased_pct": most_decreased_pct,
-        "stable_commodities": stable, "summary_points": summary_points,
+        "summary_points": summary_points,
         "note": (
             "Highlights rank price movements (₹/quintal and percentage), not absolute price levels. "
             "Possible market factors are hypotheses only and are not confirmed causes. "
