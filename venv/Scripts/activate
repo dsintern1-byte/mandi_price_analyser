@@ -35,7 +35,7 @@ deactivate () {
 # unset irrelevant variables
 deactivate nondestructive
 
-VIRTUAL_ENV="C:\Users\khush\Downloads\rajasthan_mandi_dashboard_redesigned\mandi_price_dashboard-main\venv"
+VIRTUAL_ENV="C:\Users\khush\OneDrive\Desktop\data_finding\venv"
 export VIRTUAL_ENV
 
 _OLD_VIRTUAL_PATH="$PATH"

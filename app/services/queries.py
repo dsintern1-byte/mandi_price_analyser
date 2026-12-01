@@ -586,3 +586,135 @@ def commodity_availability(db: Session, f: Filters) -> list[dict]:
             "current_msp_season": info["season"] if info else None,
         })
     return out
+
+
+def weekly_market_report(db: Session, f: Filters, end_date: date | None = None) -> dict:
+    """Movement-focused weekly market summary for PDF/dashboard reporting.
+
+    Compares the latest seven calendar days with the immediately preceding seven
+    calendar days. The output emphasizes rupee and percentage movements rather
+    than ranking commodities by their absolute price levels.
+    """
+    latest = end_date or db.scalar(
+        select(func.max(MandiPrice.price_date)).where(
+            *_conds(f, use_from=False, use_to=False)
+        )
+    )
+    if latest is None:
+        return {
+            "period_start": None, "period_end": None,
+            "previous_start": None, "previous_end": None,
+            "rows": [], "largest_increase": None, "largest_decrease": None,
+            "most_increased_pct": None, "most_decreased_pct": None,
+            "stable_commodities": [], "summary_points": [],
+            "note": "No price records available for the selected scope.",
+        }
+
+    end = latest
+    start = end - timedelta(days=6)
+    prev_end = start - timedelta(days=1)
+    prev_start = prev_end - timedelta(days=6)
+    base = _without_commodity(f)
+    out: list[dict] = []
+
+    def avg_for(commodity: str, period_start: date, period_end: date):
+        stmt = select(
+            func.avg(MandiPrice.modal_price),
+            func.count(MandiPrice.modal_price),
+            func.count(func.distinct(MandiPrice.market)),
+        ).where(
+            *_conds(base, commodity, use_from=False, use_to=False),
+            MandiPrice.price_date >= period_start,
+            MandiPrice.price_date <= period_end,
+            MandiPrice.modal_price.is_not(None),
+        )
+        avg_, count_, markets_ = db.execute(stmt).one()
+        return (float(avg_) if avg_ is not None else None,
+                int(count_ or 0), int(markets_ or 0))
+
+    for commodity in COMMODITIES:
+        now, count_now, markets_now = avg_for(commodity, start, end)
+        prev, count_prev, markets_prev = avg_for(commodity, prev_start, prev_end)
+        change_rupees = round(now - prev, 2) if now is not None and prev is not None else None
+        change_pct = analytics.pct_change(now, prev)
+        if change_rupees is None:
+            direction = "insufficient_comparison_data"
+        elif change_rupees > 0:
+            direction = "increased"
+        elif change_rupees < 0:
+            direction = "decreased"
+        else:
+            direction = "unchanged"
+        out.append({
+            "commodity": commodity,
+            "weekly_average": round(now, 2) if now is not None else None,
+            "previous_average": round(prev, 2) if prev is not None else None,
+            "change_rupees": change_rupees,
+            "change_pct": round(float(change_pct), 2) if change_pct is not None else None,
+            "direction": direction,
+            "records": count_now, "markets": markets_now,
+            "previous_records": count_prev, "previous_markets": markets_prev,
+            "comparison_available": change_rupees is not None,
+            # These are hypotheses, not evidence-backed explanations.
+            "possible_factors": ([
+                "market arrivals and local supply", "buyer demand and trading activity",
+                "seasonality, weather or transport conditions",
+            ] if change_rupees is not None and change_rupees != 0 else []),
+        })
+
+    comparable = [r for r in out if r["change_rupees"] is not None]
+    increases = [r for r in comparable if r["change_rupees"] > 0]
+    decreases = [r for r in comparable if r["change_rupees"] < 0]
+    stable = [r for r in comparable if r["change_rupees"] == 0]
+    largest_increase = max(increases, key=lambda r: r["change_rupees"]) if increases else None
+    largest_decrease = min(decreases, key=lambda r: r["change_rupees"]) if decreases else None
+    most_increased_pct = max(
+        (r for r in comparable if r["change_pct"] is not None),
+        key=lambda r: r["change_pct"], default=None,
+    )
+    most_decreased_pct = min(
+        (r for r in comparable if r["change_pct"] is not None),
+        key=lambda r: r["change_pct"], default=None,
+    )
+
+    summary_points = []
+    if largest_increase:
+        summary_points.append({
+            "type": "increase", "commodity": largest_increase["commodity"],
+            "text": (f'{largest_increase["commodity"]} increased by '
+                     f'₹{largest_increase["change_rupees"]:,.2f}/quintal '
+                     f'({largest_increase["change_pct"]:+.2f}%) compared with the previous period.'),
+        })
+    if largest_decrease:
+        summary_points.append({
+            "type": "decrease", "commodity": largest_decrease["commodity"],
+            "text": (f'{largest_decrease["commodity"]} decreased by '
+                     f'₹{abs(largest_decrease["change_rupees"]):,.2f}/quintal '
+                     f'({largest_decrease["change_pct"]:+.2f}%) compared with the previous period.'),
+        })
+    if stable:
+        summary_points.append({
+            "type": "stable", "commodities": [r["commodity"] for r in stable],
+            "text": "No change in the calculated weekly average for: "
+                    + ", ".join(r["commodity"] for r in stable) + ".",
+        })
+    if not comparable:
+        summary_points.append({
+            "type": "data_limit", "text": "Insufficient previous-period records to calculate weekly movements.",
+        })
+
+    return {
+        "period_start": start.isoformat(), "period_end": end.isoformat(),
+        "previous_start": prev_start.isoformat(), "previous_end": prev_end.isoformat(),
+        "rows": out, "largest_increase": largest_increase,
+        "largest_decrease": largest_decrease,
+        "most_increased_pct": most_increased_pct,
+        "most_decreased_pct": most_decreased_pct,
+        "stable_commodities": stable, "summary_points": summary_points,
+        "note": (
+            "Highlights rank price movements (₹/quintal and percentage), not absolute price levels. "
+            "Possible market factors are hypotheses only and are not confirmed causes. "
+            "Comparisons use stored modal-price records within the defined calendar windows; "
+            "coverage can vary between periods."
+        ),
+    }
