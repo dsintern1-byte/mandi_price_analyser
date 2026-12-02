@@ -324,3 +324,67 @@ curl -X POST "http://127.0.0.1:8000/api/history/backfill?date_from=2026-11-18&da
 The endpoint accepts an inclusive date range no older than 30 days and no later than today. It queries the configured mirror, validates each response against the requested date, Rajasthan, and the requested commodity, records per-source collection logs, and continues after individual request failures. For a complete weekly comparison, collect at least 14 consecutive calendar days. The weekly report anchors its current seven-day window to the latest stored date in the selected scope and compares it with the immediately preceding seven calendar days. Missing period averages are labelled as insufficient data; no dates are filled or interpolated.
 
 `reportlab` is required for PDF generation and is included in `requirements.txt`. The PDF embeds the bundled DejaVu Sans font so the rupee symbol renders consistently.
+
+
+## Historical data collection (CSV only)
+
+Separate from the live refresh and the MySQL database: **nothing here reads or writes SQL**, and the
+dashboard, `/api/*` endpoints and live scheduler are untouched. Code: `app/historical/`, CLI:
+`scripts/historical_data.py`, tests: `tests/test_historical.py`.
+
+### Which source can supply 2024-2026?
+
+| Source | Verdict |
+|---|---|
+| `api.dharun.dev/v1/mandi` | **Not usable for history.** Its docs state `date` must be within the last 30 days and only 30 days are kept. `probe` re-checks this with real requests. |
+| data.gov.in "Variety-wise Daily Market Prices Data of Commodity" (`35985678-0d79-46b4-9ed6-6f13308a1d24`) | The resource other projects report multi-year history from, filterable per day with `Arrival_Date`. **Must be verified from your machine with `probe`**; it is reported to refuse non-Indian IPs. |
+
+Needs `DATA_GOV_API_KEY` in `.env` (the same free key the live pipeline uses).
+
+### Workflow
+
+```powershell
+python -m scripts.historical_data probe        # 1. proves what the API really returns for 2024/2025/2026
+python -m scripts.historical_data collect      # 2. Wheat, Bajra, Maize, Rajasthan, 2024-01-01 .. today
+python -m scripts.historical_data status       # 3. rows, dates, gaps, failed days
+python -m scripts.historical_data prepare-ml   # 4. validate + build ML / report datasets
+python -m scripts.historical_data retention plan     # 5. preview deletions (deletes nothing)
+```
+
+`collect` options: `--from/--to YYYY-MM-DD`, `--commodity Maize` (repeatable), `--force`.
+All settings are `HIST_*` environment variables (see `app/historical/settings.py`), e.g.
+`HIST_START_DATE`, `HIST_REQUEST_DELAY`, `HIST_RETRIES`, `HIST_BASE_URL`, `HIST_DATA_DIR`.
+
+### How it behaves
+
+- **Date filtering:** one request per (date, commodity) using `filters[Arrival_Date]`; every returned row must
+  carry that date, state and commodity or it is rejected. If the API ignores the date filter the run aborts.
+- **Pagination:** follows rows actually returned and the reported `total`; a day that cannot be read in full is
+  marked failed, never stored half-read.
+- **Retries/errors:** exponential backoff (honours `Retry-After`) for timeouts, 429, 5xx; 401/403 abort at once;
+  the run stops after `HIST_MAX_CONSECUTIVE_FAILURES` failures in a row; API keys are redacted everywhere.
+- **Resumable:** `data/historical/state/checkpoint.csv` remembers finished days; re-runs skip them and retry failures.
+- **Storage:** `data/historical/prices/<commodity>_<year>.csv`. Duplicate key = date + state + district + market +
+  commodity + variety + grade. Existing rows are never changed; a same-key row with different prices is kept as
+  stored and logged in `quality/conflicts.csv`. Rejected rows and their reasons go to `quality/rejected.csv`.
+- **Honest verdicts:** `COMPLETE` needs real stored rows and zero failed days; otherwise `PARTIAL`, `ABORTED` or `NO DATA`.
+
+### Validation and ML preparation
+
+Stage 1 (before storing): Rajasthan only, requested commodity only, parseable date, positive numeric
+min/max/modal prices inside a plausible Rs/quintal range (catches Rs/kg and Rs/tonne mistakes).
+Stage 2 (`prepare-ml`): min <= modal <= max, no duplicate keys, outliers (modal beyond 1.5x its commodity-month
+median, groups of 5+) flagged and excluded from training but kept in the raw CSVs. Outputs in `data/historical/ml/`:
+`training_dataset.csv`, `daily_commodity_summary.csv`, `flagged_outliers.csv`, `rejected_for_ml.csv`,
+`quality_report.md/.json`. Each commodity is `READY` only with enough rows and distinct dates
+(`HIST_ML_MIN_ROWS`, `HIST_ML_MIN_DAYS`). Nothing is filled or interpolated.
+
+### Retention policy (never deletes without your confirmation)
+
+- Deletion can only be applied on/after `HIST_RETENTION_DELETE_AFTER` (default `12-26`, i.e. 26 December).
+- Eligible rows: dated before `today - HIST_RETENTION_KEEP_DAYS` (default 730 = a rolling 2 years).
+- `retention plan` lists exactly what is eligible and prints a token tied to the current files and cutoff.
+- `retention apply` needs you to type `DELETE <token>` (or pass `--token`); it refuses in non-interactive runs
+  without a token, and refuses if the files changed since the plan. A backup is copied to
+  `data/historical/_retention_backup/` first (`HIST_RETENTION_BACKUP=false` disables it).
+- Collection and `prepare-ml` never delete. Re-run `prepare-ml` after a deletion.
