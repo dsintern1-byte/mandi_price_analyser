@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 
@@ -15,6 +16,9 @@ from .base import ApiError, SourceAuthError, TransientError
 logger = logging.getLogger(__name__)
 
 _SECRET = re.compile(r"(api[-_]?key=)[^&\s'\"]+", re.IGNORECASE)
+# data.gov.in never answers requests that carry the default "python-requests" User-Agent but answers
+# a curl-style agent in about a second, so sessions created here send one (SOURCE_USER_AGENT overrides).
+DEFAULT_USER_AGENT = os.environ.get("SOURCE_USER_AGENT") or "curl/8.4.0"
 RETRY_STATUS = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530}
 
 
@@ -28,7 +32,10 @@ class HttpClient:
     def __init__(self, session: requests.Session | None = None, retries: int | None = None,
                  backoff: float | None = None, connect_timeout: int | None = None,
                  read_timeout: int | None = None, sleep=time.sleep):
-        self.session = session or requests.Session()
+        if session is None:
+            session = requests.Session()
+            session.headers.update({"User-Agent": DEFAULT_USER_AGENT, "Accept": "*/*"})
+        self.session = session
         self.retries = settings.source_retries if retries is None else retries
         self.backoff = settings.source_backoff_seconds if backoff is None else backoff
         self.timeout = (connect_timeout or settings.source_connect_timeout,

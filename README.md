@@ -345,7 +345,7 @@ Needs `DATA_GOV_API_KEY` in `.env` (the same free key the live pipeline uses).
 
 ```powershell
 python -m scripts.historical_data probe        # 1. proves what the API really returns for 2024/2025/2026
-python -m scripts.historical_data collect      # 2. Wheat, Bajra, Maize, Rajasthan, 2024-01-01 .. today
+python -m scripts.historical_data collect      # 2. Wheat, Bajra, Maize, Mustard, Soybean, Gram, Rajasthan, 2024-01-01 .. today
 python -m scripts.historical_data status       # 3. rows, dates, gaps, failed days
 python -m scripts.historical_data prepare-ml   # 4. validate + build ML / report datasets
 python -m scripts.historical_data retention plan     # 5. preview deletions (deletes nothing)
@@ -388,3 +388,56 @@ median, groups of 5+) flagged and excluded from training but kept in the raw CSV
   without a token, and refuses if the files changed since the plan. A backup is copied to
   `data/historical/_retention_backup/` first (`HIST_RETENTION_BACKUP=false` disables it).
 - Collection and `prepare-ml` never delete. Re-run `prepare-ml` after a deletion.
+
+
+### Probe output and dependency pins
+
+`python -m scripts.historical_data probe` tests data.gov.in and the Dharun mirror independently (`--only datagov` / `--only dharun` to run one). It prints real HTTP status, response time, errors and record counts, and marks a source `WORKING` only when it returned valid mandi price records. Dharun keeps only the last 30 days, so it is reported as a live feed and never used for history. `requirements.txt` pins `chardet<6` with `urllib3`/`charset-normalizer` ranges to avoid `RequestsDependencyWarning` with `requests==2.32.3`.
+
+### data.gov.in and the User-Agent
+
+data.gov.in does not answer requests sent with the default `python-requests` User-Agent (they hang until the timeout), while the same request with a curl-style agent returns in about a second. Both the historical client and the live data.gov.in sources now send `curl/8.4.0`. Override with `HIST_USER_AGENT` (historical) or `SOURCE_USER_AGENT` (live sources) in `.env`. `python -m scripts.diagnose_datagov` tests each filter combination separately.
+
+
+### Forecasting (train on history, test on held-out data)
+
+```
+pip install -r requirements.txt
+python -m scripts.historical_data prepare-ml
+python -m scripts.forecast backtest        # train before 2026-12-01, test on the rest; writes ml/forecast_report.md
+python -m scripts.forecast train-final     # after the backtest: train on ALL data
+python -m scripts.forecast predict         # ~7-day-ahead forecast per market -> ml/forecasts_latest.csv
+```
+
+The model predicts the change from each market's latest price, and is always compared with "price stays the same". Samples are split by target date and features only use past reports (`tests/test_forecast.py` proves both).
+
+#### Walk-forward backtest (is the model going stale? which crops are proven?)
+
+```powershell
+python -m scripts.forecast walkforward                                   # monthly folds from 2025-07-01 (a few minutes)
+python -m scripts.forecast walkforward --first-test 2026-01-01 --step-months 2   # faster
+```
+
+For each month, a model is trained only on data known before that month and used for forecasts issued in it;
+a second model trained once and never refreshed is scored on the same forecasts. "Better"/"worse" than
+"price stays the same" is declared only when the 95% bootstrap interval (resampling calendar weeks) excludes
+zero. A crop is marked SUPPORTED only if it is better in that sense and beat the baseline in at least 60% of
+months. Output: `ml/walkforward_report.md`, `.json`, `walkforward_predictions.csv`. Tests: `tests/test_walkforward.py`
+(including a leakage check and a check that real, learnable patterns are detected while random walks never
+come out "better").
+
+#### Publishing: proven crops only, calibrated price ranges
+
+```powershell
+python -m scripts.forecast walkforward          # refresh the evidence (monthly)
+python -m scripts.forecast train-final          # retrain on all data (retraining measurably helps)
+python -m scripts.forecast predict --publish    # -> ml/forecasts_publish.csv
+```
+
+- `--supported-only` keeps only crops the last walk-forward run marked SUPPORTED; it refuses to run if that report
+  is missing, older than 45 days behind the data, or for a different horizon.
+- `--calibrated-ranges` adds `range_low_80` / `range_high_80`: a split-conformal correction (per crop) computed from the
+  realised out-of-sample forecasts of the last ~6 months. The walk-forward report shows the coverage this actually
+  achieved month by month. Use the range only where `range_status` is `calibrated (80%)`; the older
+  `likely_low_p10` / `likely_high_p90` columns are not calibrated.
+- `forecasts_latest.csv` (all crops, internal) is never changed by publishing. Tests: `tests/test_calibration.py`.

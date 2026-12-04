@@ -1,4 +1,4 @@
-"""The three commodities this collector supports, with the spellings Agmarknet uses.
+"""The six commodities this collector supports, with the spellings Agmarknet uses.
 
 Kept separate from app.commodities on purpose: the dashboard's five-commodity list (and its MSP
 tables, filters and tests) is not touched by historical collection.
@@ -25,6 +25,17 @@ COMMODITIES: tuple[HistCommodity, ...] = (
                   ("bajra", "bajra(pearl millet/cumbu)", "bajra(pearl millet)", "pearl millet"),
                   Decimal("800"), Decimal("6000")),
     HistCommodity("Maize", ("Maize",), ("maize",), Decimal("800"), Decimal("6000")),
+    HistCommodity("Mustard", ("Mustard", "Rapeseed & Mustard"),
+                  ("mustard", "rapeseed & mustard", "rapeseed and mustard", "rapeseed/mustard"),
+                  Decimal("2500"), Decimal("12000")),
+    HistCommodity("Soybean", ("Soyabean", "Soybean"),
+                  ("soybean", "soyabean", "soya bean", "soyabeans", "soybeans"),
+                  Decimal("2000"), Decimal("10000")),
+    # Whole Bengal gram only; "Gram Dal", "Black Gram (Urd)" and "Green Gram (Moong)" are different
+    # commodities and stay unsupported (rejected as unsupported_commodity).
+    HistCommodity("Gram", ("Bengal Gram(Gram)(Whole)", "Gram", "Chana"),
+                  ("gram", "chana", "gram (chana)", "bengal gram", "bengal gram(gram)(whole)", "chickpea"),
+                  Decimal("2500"), Decimal("12000")),
 )
 BY_NAME = {c.name: c for c in COMMODITIES}
 

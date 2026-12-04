@@ -72,7 +72,10 @@ def client_for(cfg, handler):
 def test_commodity_aliases_and_unsupported():
     assert normalize("Bajra(Pearl Millet/Cumbu)") == "Bajra"
     assert normalize("MAIZE") == "Maize"
-    assert normalize("Maize Seed") is None and normalize("Gram") is None
+    assert normalize("Maize Seed") is None and normalize("Gram Dal") is None
+    assert normalize("Black Gram (Urd Beans)(Whole)") is None and normalize("Green Gram (Moong)(Whole)") is None
+    assert normalize("Soyabean") == "Soybean" and normalize("Rapeseed & Mustard") == "Mustard"
+    assert normalize("Bengal Gram(Gram)(Whole)") == "Gram" and normalize("Chana") == "Gram"
     with pytest.raises(ValueError):
         resolve(["Rice"])
 
@@ -427,3 +430,108 @@ def test_probe_without_key_does_not_call_the_api(tmp_path):
     client, s = client_for(cfg, lambda p: Resp(200, {"records": []}))
     rep = run_probe(cfg, client, (WHEAT,), date(2026, 12, 2), check_mirror=False, out=lambda *_: None)
     assert rep["connectivity"] == "no_api_key" and s.calls == []
+
+
+# ----------------------------------------------------------------------------- probe isolation
+def _mirror_row(day, commodity="Wheat"):
+    return {"state": "Rajasthan", "district": "Jaipur", "market": "Jaipur", "commodity": commodity, "variety": "Other",
+            "grade": "FAQ", "arrival_date": day.isoformat(), "min_price": "2400", "max_price": "2800",
+            "modal_price": "2600"}
+
+
+def _mirror_session(today, old_ok=False):
+    def handler(p):
+        day = date.fromisoformat(p["date"])
+        if (today - day).days > 30 and not old_ok:
+            return Resp(400, {"error": {"message": "date must be within the last 30 days"}})
+        return Resp(200, {"data": [_mirror_row(day)]})
+    return FakeSession(handler)
+
+
+def test_datagov_crash_does_not_stop_dharun(cfg):
+    today = date(2026, 12, 2)
+
+    class Boom(FakeSession):
+        def get(self, *a, **k):
+            raise RuntimeError("boom")
+    client = HistClient(cfg, session=Boom(lambda p: None), sleep=lambda s: None)
+    rep = run_probe(cfg, client, (WHEAT,), today, mirror_session=_mirror_session(today), out=lambda *_: None)
+    assert rep["datagov"]["status"] == "NOT_WORKING"
+    assert rep["dharun"]["status"] == "WORKING"
+    assert "CONFIRMED" in rep["dharun"]["limit_30_days"] and rep["dharun"]["limit_30_days"].startswith("CONFIRMED")
+
+
+def test_dharun_failure_does_not_stop_datagov(cfg):
+    today = date(2026, 12, 2)
+
+    def handler(p):
+        day = day_of(p)
+        return Resp(200, {"total": 1, "records": [make_row(day or date(2026, 11, 30))]})
+    client, _ = client_for(cfg, handler)
+
+    class Down:
+        def get(self, *a, **k):
+            raise requests.exceptions.ConnectionError("dns failure")
+    rep = run_probe(cfg, client, (WHEAT,), today, mirror_session=Down(), out=lambda *_: None)
+    assert rep["datagov"]["status"] == "WORKING" and rep["dharun"]["status"] == "NOT_WORKING"
+    assert rep["dharun"]["checks"]["recent"]["error"]
+
+
+def test_http_200_with_no_valid_records_is_not_working(cfg):
+    today = date(2026, 12, 2)
+    client, _ = client_for(cfg, lambda p: Resp(200, {"total": 0, "records": []}))
+    rep = run_probe(cfg, client, (WHEAT,), today, mirror_session=FakeSession(lambda p: Resp(200, {"data": []})),
+                    out=lambda *_: None)
+    assert rep["datagov"]["status"] == "NOT_WORKING"
+    assert rep["dharun"]["status"] == "NOT_WORKING"
+
+
+def test_garbage_records_are_not_counted_as_valid(cfg):
+    today = date(2026, 12, 2)
+    bad = lambda day: make_row(day, lo="0", hi="0", modal="0")  # noqa: E731
+    client, _ = client_for(cfg, lambda p: Resp(200, {"total": 1, "records": [bad(day_of(p) or date(2026, 11, 30))]}))
+    rep = run_probe(cfg, client, (WHEAT,), today, check_mirror=False, out=lambda *_: None)
+    assert rep["datagov"]["status"] == "NOT_WORKING"
+
+
+def test_probe_reports_status_time_and_counts(cfg):
+    today = date(2026, 12, 2)
+    client, _ = client_for(cfg, lambda p: Resp(200, {"total": 1, "records": [make_row(day_of(p) or date(2026, 11, 30))]}))
+    rep = run_probe(cfg, client, (WHEAT,), today, mirror_session=_mirror_session(today), out=lambda *_: None)
+    ep = rep["datagov"]["endpoint_request"]
+    assert ep["http"] == 200 and ep["seconds"] is not None and ep["records_returned"] == 1
+    assert all(s["http"] == 200 and s["seconds"] is not None for s in rep["datagov"]["samples"])
+    chk = rep["dharun"]["checks"]
+    assert chk["recent"]["http"] == 200 and chk["recent"]["valid_records"] == 1
+    assert chk["60 days ago"]["http"] == 400 and chk["60 days ago"]["error"]
+
+
+def test_no_key_skips_datagov_but_still_tests_dharun(tmp_path):
+    cfg = HistSettings(api_key="", data_dir=tmp_path / "h")
+    today = date(2026, 12, 2)
+    client, s = client_for(cfg, lambda p: Resp(200, {"records": []}))
+    rep = run_probe(cfg, client, (WHEAT,), today, mirror_session=_mirror_session(today), out=lambda *_: None)
+    assert rep["datagov"]["status"] == "NOT_TESTED" and s.calls == []
+    assert rep["dharun"]["status"] == "WORKING"
+
+
+# ----------------------------------------------------------------------------- user agent / host check
+def test_sessions_created_by_clients_send_a_non_python_user_agent(cfg):
+    from app.sources.http import HttpClient
+    for session in (HistClient(cfg).session, HttpClient().session):
+        assert session.headers["User-Agent"].startswith("curl/")
+    assert load_settings(env={"HIST_USER_AGENT": "X/1"}, dotenv_path=cfg.data_dir / "none").user_agent == "X/1"
+
+
+def test_probe_separates_host_reachable_from_filters_hanging(cfg):
+    today = date(2026, 12, 2)
+
+    def handler(p):
+        if not any(k.startswith("filters[") for k in p):
+            return Resp(200, {"total": 83453087, "records": [make_row(date(2026, 11, 30))]})
+        return requests.exceptions.ReadTimeout("slow")
+    client, _ = client_for(cfg, handler)
+    rep = run_probe(cfg, client, (WHEAT,), today, check_mirror=False, out=lambda *_: None)
+    dg = rep["datagov"]
+    assert dg["host_check"]["http"] == 200 and dg["status"] == "NOT_WORKING"
+    assert dg["reason"].startswith("host answers unfiltered requests")

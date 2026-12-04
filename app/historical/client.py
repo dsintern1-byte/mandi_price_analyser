@@ -77,12 +77,17 @@ class HistClient:
     def __init__(self, cfg: HistSettings, session: requests.Session | None = None,
                  sleep=time.sleep, style: tuple[str, str, str] | None = None):
         self.cfg = cfg
-        self.session = session or requests.Session()
+        if session is None:
+            session = requests.Session()
+            session.headers.update({"User-Agent": cfg.user_agent, "Accept": "*/*"})
+        self.session = session
         self.sleep = sleep
         self.style = style or FILTER_STYLES[0]
         self._learned_names: dict[str, str] = {}
         self.requests = 0
         self.failed_requests = 0
+        self.last_status: int | None = None      # HTTP status of the most recent response (diagnostics)
+        self.last_elapsed: float | None = None   # seconds the most recent request took
 
     # ------------------------------------------------------------------ low level
     @property
@@ -103,15 +108,19 @@ class HistClient:
         for attempt in range(retries + 1):
             self.requests += 1
             retry_after = None
+            started = time.monotonic()
+            self.last_status = None
             try:
                 resp = self.session.get(self.url, params=params,
                                         timeout=(self.cfg.connect_timeout, self.cfg.read_timeout))
+                self.last_status = getattr(resp, "status_code", None)
             except requests.exceptions.Timeout:
                 last = TransientError(f"timed out after {self.cfg.read_timeout}s")
             except requests.exceptions.RequestException as exc:
                 last = TransientError(f"request failed: {redact(exc)}")
             else:
                 status = resp.status_code
+                self.last_elapsed = time.monotonic() - started
                 if status in (401, 403):
                     self.failed_requests += 1
                     raise AuthError(f"access denied (HTTP {status}); check DATA_GOV_API_KEY")
@@ -128,6 +137,7 @@ class HistClient:
                         last = TransientError("response was not valid JSON")
                     else:
                         return self._check_payload(payload)
+            self.last_elapsed = time.monotonic() - started
             self.failed_requests += 1
             if attempt < retries:
                 self.sleep(self._delay(attempt, retry_after))

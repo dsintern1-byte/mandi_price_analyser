@@ -33,10 +33,16 @@ def _d(text: str) -> date:
 
 def cmd_probe(cfg, args) -> int:
     commodities = resolve(args.commodity or cfg.commodities)
-    report = run_probe(cfg, HistClient(cfg), commodities, date.today(), check_mirror=not args.no_mirror)
-    ok = report.get("connectivity") == "ok" and any(v == "RECORDS FOUND" for v in report.get("years", {}).values())
-    print("\nVERDICT: " + ("historical records were found; `collect` can proceed."
-                           if ok else "historical availability is NOT confirmed. Do not rely on this source yet."))
+    only = getattr(args, "only", None)
+    report = run_probe(cfg, HistClient(cfg), commodities, date.today(),
+                       check_mirror=(only in (None, "dharun")) and not args.no_mirror,
+                       check_datagov=only in (None, "datagov"))
+    dg, dh = report["datagov"], report["dharun"]
+    print(f"\nVERDICT data.gov.in    : {dg['status']}")
+    print(f"VERDICT api.dharun.dev : {dh['status']}  (live feed, last 30 days only; never used for history)")
+    ok = dg["status"] == "WORKING"
+    print("\n" + ("data.gov.in returned valid historical records; `collect` can proceed."
+                   if ok else "data.gov.in historical availability is NOT confirmed. Do not rely on this source yet."))
     return 0 if ok else 1
 
 
@@ -129,6 +135,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("probe", help="verify endpoints and real historical availability")
     p.add_argument("--commodity", action="append")
     p.add_argument("--no-mirror", action="store_true", help="skip the api.dharun.dev 30-day-limit check")
+    p.add_argument("--only", choices=["datagov", "dharun"], help="test just one source")
     p.set_defaults(fn=cmd_probe)
     p = sub.add_parser("collect", help="fetch history into CSV files")
     p.add_argument("--from", dest="from_date", type=_d)

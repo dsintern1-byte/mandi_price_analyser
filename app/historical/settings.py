@@ -61,9 +61,13 @@ class HistSettings:
     # resource other projects report multi-year history from. The probe command verifies it.
     resource_id: str = "35985678-0d79-46b4-9ed6-6f13308a1d24"
     state: str = "Rajasthan"
+    # data.gov.in hangs (no response at all) for requests sent with the default "python-requests"
+    # User-Agent, while the same request with a curl-style agent answers in ~1s (verified by
+    # scripts/diagnose_datagov.py). Override with HIST_USER_AGENT if the host changes its mind.
+    user_agent: str = "curl/8.4.0"
     # The original live mirror. Only used by `probe` to show its date limit; never for history.
     mirror_url: str = "https://api.dharun.dev/v1/mandi"
-    commodities: tuple[str, ...] = ("Wheat", "Bajra", "Maize")
+    commodities: tuple[str, ...] = ("Wheat", "Bajra", "Maize", "Mustard", "Soybean", "Gram")
 
     # --- window -------------------------------------------------------------------------
     start_date: date = date(2024, 1, 1)
@@ -136,7 +140,7 @@ def load_settings(env: dict[str, str] | None = None, dotenv_path: Path | None = 
 
     if get("DATA_GOV_API_KEY"):
         kw["api_key"] = get("DATA_GOV_API_KEY").strip()
-    for env_name, attr in (("HIST_BASE_URL", "base_url"), ("HIST_RESOURCE_ID", "resource_id"),
+    for env_name, attr in (("HIST_BASE_URL", "base_url"), ("HIST_RESOURCE_ID", "resource_id"), ("HIST_USER_AGENT", "user_agent"),
                            ("HIST_STATE", "state"), ("MANDI_API_URL", "mirror_url"), ("HIST_RETENTION_DELETE_AFTER", "retention_delete_after")):
         if get(env_name):
             kw[attr] = get(env_name).strip()
