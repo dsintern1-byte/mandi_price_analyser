@@ -238,7 +238,7 @@ def test_cli_predict_publish_end_to_end(tmp_path):
         rep = json.loads((ml / "walkforward_report.json").read_text())
         supported = {c for c, v in rep["by_commodity"].items() if v["decision"].startswith("SUPPORTED")}
         assert supported, "the learnable synthetic data should have at least one supported crop"
-        code = cli.main(["predict", "--publish"])
+        code = cli.main(["predict", "--publish", "--as-of", "2025-10-01"])
         assert code == 0
         pub = pd.read_csv(ml / "forecasts_publish.csv")
         assert set(pub["commodity"]) == supported
@@ -252,7 +252,7 @@ def test_cli_predict_publish_end_to_end(tmp_path):
         rep["by_commodity"] = {c: {"decision": "NOT SUPPORTED: no proven edge"} for c in rep["by_commodity"]}
         (ml / "walkforward_report.json").write_text(json.dumps(rep))
         (ml / "forecasts_publish.csv").unlink()
-        assert cli.main(["predict", "--publish"]) == 1 and not (ml / "forecasts_publish.csv").exists()
+        assert cli.main(["predict", "--publish", "--as-of", "2025-10-01"]) == 1 and not (ml / "forecasts_publish.csv").exists()
         # report removed -> refused
         (ml / "walkforward_report.json").unlink()
         assert cli.main(["predict", "--supported-only"]) == 2

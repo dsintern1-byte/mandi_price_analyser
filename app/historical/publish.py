@@ -110,3 +110,38 @@ def finalize(ml_dir: Path, out: pd.DataFrame, info: dict, *, supported_only: boo
         out, note, _ = add_calibrated_ranges(out, ml_dir, data_last, max_age_days=max_report_age_days)
         notes.append(note)
     return out, notes
+
+
+def apply_publish_filters(out: pd.DataFrame, today: date, min_days_ahead: int | None = 1,
+                          max_change_pct: float | None = 10.0) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+    """Split forecasts into (kept, withheld, notes).
+
+    * date filter: forecast_for_date must be at least `min_days_ahead` days after `today` (default: tomorrow or
+      later), so a forecast for a day that has already passed is never published. None switches it off.
+    * size filter: |expected_change_pct| above `max_change_pct` (default 10) is withheld, because moves that big
+      come from thin or erratic markets. None or 0 switches it off.
+    Withheld rows keep every column and gain `withheld_reason`; nothing is silently dropped.
+    """
+    why = pd.Series([[] for _ in range(len(out))], index=out.index, dtype=object)
+    n_date = n_big = 0
+    if min_days_ahead is not None and len(out):
+        earliest = pd.Timestamp(today) + pd.Timedelta(days=min_days_ahead)
+        past = (pd.to_datetime(out["forecast_for_date"]) < earliest).to_numpy()
+        n_date = int(past.sum())
+        for i in np.flatnonzero(past):
+            why.iloc[i] = why.iloc[i] + [f"forecast date already passed or too soon (needs {earliest.date()} or later)"]
+    if max_change_pct and len(out):
+        big = (out["expected_change_pct"].abs() > max_change_pct).to_numpy()
+        n_big = int(big.sum())
+        for i in np.flatnonzero(big):
+            why.iloc[i] = why.iloc[i] + [f"expected change beyond +/-{max_change_pct:g}%"]
+    held = why.map(bool)
+    withheld = out[held].copy()
+    withheld["withheld_reason"] = why[held].map("; ".join)
+    kept = out[~held].reset_index(drop=True)
+    notes = []
+    if n_date:
+        notes.append(f"Withheld {n_date} forecast(s) whose date has already passed (collect fresher data to avoid this).")
+    if n_big:
+        notes.append(f"Withheld {n_big} forecast(s) with an expected change beyond +/-{max_change_pct:g}% (usually thin markets).")
+    return kept, withheld.reset_index(drop=True), notes
